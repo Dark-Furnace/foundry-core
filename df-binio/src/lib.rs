@@ -1,6 +1,5 @@
 #![doc = include_str!("guide.md")]
 
-use std::borrow::Cow;
 use std::fmt;
 
 #[cfg(doctest)]
@@ -18,15 +17,14 @@ struct ReadmeDoctests;
 /// or output buffer. A compound read can fail partway through a field.
 /// For example, a short variable-length integer payload reports the offset
 /// immediately after its header.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
     /// A field runs past the end of the input.
-    #[error("{format}: {field} at 0x{offset:x} needs {need} bytes, but only {left} are left")]
     Truncated {
         /// The format being read (`"dme"`).
         format: &'static str,
-        /// Field name prefixed by enclosing records from [`Reader::within`] or [`Reader::push`].
+        /// Field name prefixed by enclosing records from [`Reader::within`].
         field: String,
         /// Start of the failed read, possibly after a variable integer header.
         offset: usize,
@@ -36,11 +34,10 @@ pub enum Error {
         left: usize,
     },
     /// A field holds a value outside its permitted range or violates a format rule.
-    #[error("{format}: {field} at 0x{offset:x}: {message}")]
     Invalid {
         /// The format being read or written.
         format: &'static str,
-        /// Path of the field that failed. [`Writer`] methods report the name you pass.
+        /// Field name prefixed by enclosing records from [`Reader::within`] or [`Writer::within`].
         field: String,
         /// Position of the invalid field in the input or output.
         offset: usize,
@@ -49,18 +46,43 @@ pub enum Error {
     },
 }
 
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Truncated {
+                format,
+                field,
+                offset,
+                need,
+                left,
+            } => write!(
+                f,
+                "{format}: {field} at 0x{offset:x} needs {need} bytes, but only {left} are left"
+            ),
+            Error::Invalid {
+                format,
+                field,
+                offset,
+                message,
+            } => write!(f, "{format}: {field} at 0x{offset:x}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
 /// A result with [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A cursor over a byte slice, with a field-path stack for error messages.
+/// Reads little-endian fields from a byte slice.
 ///
 /// A read that returns [`Error::Truncated`] leaves the cursor where it was,
 /// except that [`Reader::uvar`] and [`Reader::svar`] keep the first byte once
-/// they have read it. [`Reader::count`] and [`Reader::magic`] also advance past
+/// they have read it. [`Reader::item_count`] and [`Reader::magic`] also advance past
 /// a value they read in full and then reject with [`Error::Invalid`].
 pub struct Reader<'a> {
     data: &'a [u8],
-    pos: usize,
+    position: usize,
     format: &'static str,
     path: Vec<String>,
 }
@@ -70,7 +92,7 @@ impl fmt::Debug for Reader<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reader")
             .field("format", &self.format)
-            .field("pos", &self.pos)
+            .field("position", &self.position)
             .field("len", &self.data.len())
             .field("path", &self.path)
             .finish()
@@ -78,165 +100,246 @@ impl fmt::Debug for Reader<'_> {
 }
 
 impl<'a> Reader<'a> {
-    /// A reader at the start of `data`, for the named format.
+    /// Creates a reader at the start of `data`. Errors carry the `format` name.
     pub fn new(format: &'static str, data: &'a [u8]) -> Self {
         Reader {
             data,
-            pos: 0,
+            position: 0,
             format,
             path: Vec::new(),
         }
     }
 
-    /// The current offset.
-    pub fn pos(&self) -> usize {
-        self.pos
+    /// The offset of the next byte to read, from the start of the input.
+    pub fn position(&self) -> usize {
+        self.position
     }
 
-    /// Bytes left.
-    pub fn left(&self) -> usize {
-        self.data.len() - self.pos
+    /// The number of bytes left to read.
+    pub fn remaining(&self) -> usize {
+        self.data.len() - self.position
     }
 
-    /// The whole input.
+    /// The whole input, including bytes already read.
     pub fn data(&self) -> &'a [u8] {
         self.data
     }
 
-    /// Enters a field path component (`"meshes[3]"`) for error messages.
+    /// Runs `f` with `name` added to the field path of any error raised inside it.
     ///
-    /// Call [`Reader::pop`] when you leave the record. Returning early with `?`
-    /// skips that call, so if you keep using the reader, later errors name the
-    /// wrong record. Prefer [`Reader::within`], which always restores the path.
-    pub fn push(&mut self, name: impl Into<String>) {
-        self.path.push(name.into());
-    }
-
-    /// Leaves the innermost path component entered with [`Reader::push`].
-    /// Does nothing if the path is empty.
-    pub fn pop(&mut self) {
-        self.path.pop();
-    }
-
-    /// Runs `f` under a nested field path, popping it on success or error.
-    /// Propagates errors without rolling back the cursor.
+    /// If the record is a single value, pass an empty field name to the read
+    /// inside `f`. Errors then name the record alone, as in `name_hashes[3]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from `f`. The path is restored, but the cursor stays
+    /// after the last successful read.
     pub fn within<T>(
         &mut self,
         name: impl Into<String>,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.push(name);
-        let r = f(self);
-        self.pop();
-        r
+        self.path.push(name.into());
+        let result = f(self);
+        self.path.pop();
+        result
     }
 
-    fn field(&self, name: &str) -> String {
-        let mut s = self.path.join(".");
-        if !name.is_empty() {
-            if !s.is_empty() {
-                s.push('.');
-            }
-            s.push_str(name);
-        }
-        s
-    }
-
-    /// An [`Error::Invalid`] for a field at `offset`.
+    /// Creates an [`Error::Invalid`] for the field at `offset`.
     pub fn invalid(&self, name: &str, offset: usize, message: impl Into<String>) -> Error {
         Error::Invalid {
             format: self.format,
-            field: self.field(name),
+            field: field_path(&self.path, name),
             offset,
             message: message.into(),
         }
     }
 
-    /// Borrows the next `n` bytes directly from the input.
-    /// Returns [`Error::Truncated`] without advancing if fewer remain.
+    /// Borrows the next `n` bytes from the input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
     pub fn bytes(&mut self, name: &str, n: u64) -> Result<&'a [u8]> {
-        if n > self.left() as u64 {
+        if n > self.remaining() as u64 {
             return Err(Error::Truncated {
                 format: self.format,
-                field: self.field(name),
-                offset: self.pos,
+                field: field_path(&self.path, name),
+                offset: self.position,
                 need: n,
-                left: self.left(),
+                left: self.remaining(),
             });
         }
-        let s = &self.data[self.pos..self.pos + n as usize];
-        self.pos += n as usize;
-        Ok(s)
+        let start = self.position;
+        self.position += n as usize;
+        Ok(&self.data[start..self.position])
     }
 
     /// Borrows `count` × `size` bytes from the input.
-    /// Returns [`Error::Invalid`] on multiplication overflow or [`Error::Truncated`] on short input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the multiplication overflows, or
+    /// [`Error::Truncated`] if too few bytes remain. Neither advances.
     pub fn array(&mut self, name: &str, count: u64, size: u64) -> Result<&'a [u8]> {
         match count.checked_mul(size) {
             Some(n) => self.bytes(name, n),
-            None => Err(self.invalid(name, self.pos, format!("{count} × {size} bytes overflows"))),
+            None => Err(self.invalid(
+                name,
+                self.position,
+                format!("{count} × {size} bytes overflows"),
+            )),
         }
     }
 
-    /// Copies the next `N` bytes or returns [`Error::Truncated`].
-    pub fn take<const N: usize>(&mut self, name: &str) -> Result<[u8; N]> {
-        Ok(self.bytes(name, N as u64)?.try_into().unwrap())
+    /// Copies the next `N` bytes into an array.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
+    pub fn byte_array<const N: usize>(&mut self, name: &str) -> Result<[u8; N]> {
+        let mut out = [0; N];
+        out.copy_from_slice(self.bytes(name, N as u64)?);
+        Ok(out)
     }
 
-    /// A byte. Returns [`Error::Truncated`] on short input.
+    /// Reads a byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
     pub fn u8(&mut self, name: &str) -> Result<u8> {
-        Ok(self.take::<1>(name)?[0])
+        Ok(u8::from_le_bytes(self.byte_array(name)?))
     }
 
-    /// A NUL-terminated string's bytes (without the NUL), the NUL consumed.
-    /// A missing terminator returns [`Error::Invalid`] without advancing. No UTF-8 validation is performed.
-    pub fn cstr(&mut self, name: &str) -> Result<&'a [u8]> {
-        let rest = &self.data[self.pos..];
-        let Some(end) = rest.iter().position(|&b| b == 0) else {
-            return Err(self.invalid(name, self.pos, "no NUL before the end of the input"));
-        };
-        self.pos += end + 1;
-        Ok(&rest[..end])
+    /// Reads a signed byte.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
+    pub fn i8(&mut self, name: &str) -> Result<i8> {
+        Ok(i8::from_le_bytes(self.byte_array(name)?))
     }
 
-    /// A little-endian `u16`. Returns [`Error::Truncated`] on short input.
+    /// Reads a little-endian `u16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
     pub fn u16(&mut self, name: &str) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.take(name)?))
+        Ok(u16::from_le_bytes(self.byte_array(name)?))
     }
 
-    /// A little-endian `u32`. Returns [`Error::Truncated`] on short input.
+    /// Reads a little-endian `i16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
+    pub fn i16(&mut self, name: &str) -> Result<i16> {
+        Ok(i16::from_le_bytes(self.byte_array(name)?))
+    }
+
+    /// Reads a little-endian `u32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
     pub fn u32(&mut self, name: &str) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(name)?))
+        Ok(u32::from_le_bytes(self.byte_array(name)?))
     }
 
-    /// A little-endian `u64`. Returns [`Error::Truncated`] on short input.
+    /// Reads a little-endian `i32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
+    pub fn i32(&mut self, name: &str) -> Result<i32> {
+        Ok(i32::from_le_bytes(self.byte_array(name)?))
+    }
+
+    /// Reads a little-endian `u64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
     pub fn u64(&mut self, name: &str) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(name)?))
+        Ok(u64::from_le_bytes(self.byte_array(name)?))
     }
 
-    /// A little-endian `f32`. Returns [`Error::Truncated`] on short input.
+    /// Reads a little-endian `i64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
+    pub fn i64(&mut self, name: &str) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.byte_array(name)?))
+    }
+
+    /// Reads a little-endian `f32`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
     pub fn f32(&mut self, name: &str) -> Result<f32> {
-        Ok(f32::from_le_bytes(self.take(name)?))
+        Ok(f32::from_le_bytes(self.byte_array(name)?))
     }
 
-    /// `N` little-endian `f32`s. Returns [`Error::Truncated`] on short input.
+    /// Reads a little-endian `f64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
+    pub fn f64(&mut self, name: &str) -> Result<f64> {
+        Ok(f64::from_le_bytes(self.byte_array(name)?))
+    }
+
+    /// Reads `N` little-endian `f32`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain.
     pub fn f32s<const N: usize>(&mut self, name: &str) -> Result<[f32; N]> {
-        let b = self.bytes(name, 4 * N as u64)?;
+        let bytes = self.array(name, N as u64, 4)?;
         Ok(std::array::from_fn(|i| {
-            f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())
+            let at = 4 * i;
+            f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         }))
     }
 
-    /// Reads an unsigned 2-bit-length integer, 1 to 4
-    /// bytes. The low two bits count the following bytes.
-    /// On [`Error::Truncated`], any first byte already read remains consumed.
+    /// Borrows the bytes of a NUL-terminated string, without the NUL, and
+    /// advances past the NUL. The bytes aren't checked for valid UTF-8.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] without advancing if there is no NUL.
+    pub fn cstr(&mut self, name: &str) -> Result<&'a [u8]> {
+        let rest = &self.data[self.position..];
+        let Some(end) = rest.iter().position(|&b| b == 0) else {
+            return Err(self.invalid(name, self.position, "no NUL before the end of the input"));
+        };
+        self.position += end + 1;
+        Ok(&rest[..end])
+    }
+
+    /// Reads an unsigned ForgeLight variable-length integer of one to four bytes.
+    /// See [the encoding](crate#how-the-integers-are-encoded).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] if too few bytes remain. If the first byte
+    /// was read, it stays consumed.
     pub fn uvar(&mut self, name: &str) -> Result<u32> {
         let first = self.u8(name)?;
         Ok(self.after(name, first, first & 3)? >> 2)
     }
 
-    /// Reads a signed 2-bit-length integer: the lowest bit is the sign and the next two say how many bytes follow.
-    /// On [`Error::Truncated`], any first byte already read remains consumed.
+    /// Reads a signed ForgeLight variable-length integer of one to four bytes.
+    /// See [the encoding](crate#how-the-integers-are-encoded).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] if too few bytes remain. If the first byte
+    /// was read, it stays consumed.
     pub fn svar(&mut self, name: &str) -> Result<i32> {
         let first = self.u8(name)?;
         let magnitude = (self.after(name, first, first >> 1 & 3)? >> 3) as i32;
@@ -254,10 +357,14 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(bytes))
     }
 
-    /// Reads a signature or returns [`Error::Truncated`]. A full-length mismatch
-    /// consumes the signature and returns [`Error::Invalid`].
+    /// Reads a signature and checks that it matches `expected`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if too few bytes remain, or
+    /// [`Error::Invalid`] after consuming a signature that doesn't match.
     pub fn magic(&mut self, expected: &[u8]) -> Result<()> {
-        let at = self.pos;
+        let at = self.position;
         let got = self.bytes("magic", expected.len() as u64)?;
         if got != expected {
             return Err(self.invalid(
@@ -273,113 +380,199 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Reads a little-endian `u32` count and checks it against the bytes left.
+    /// Reads how many items follow, as a little-endian `u32`, and checks that
+    /// they can fit in the remaining bytes.
     ///
-    /// Each item needs at least `min_item` bytes. A count that can't fit returns
-    /// [`Error::Invalid`] after consuming the count. A zero minimum is treated
-    /// as one. A short count field returns [`Error::Truncated`].
+    /// `min_item_size` is the fewest bytes one item can take. Zero is treated
+    /// as one. Use [`Writer::item_count`] to write the count.
     ///
-    /// Use [`Writer::len_u32`] to write the count.
-    pub fn count(&mut self, name: &str, min_item: u64) -> Result<u32> {
-        let at = self.pos;
-        let n = self.u32(name)?;
-        let min_item = min_item.max(1);
-        if (n as u64).saturating_mul(min_item) > self.left() as u64 {
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] without advancing if the count itself is cut
+    /// short, or [`Error::Invalid`] after consuming a count that can't fit.
+    pub fn item_count(&mut self, name: &str, min_item_size: u64) -> Result<u32> {
+        let at = self.position;
+        let count = self.u32(name)?;
+        let min_item_size = min_item_size.max(1);
+        if u64::from(count).saturating_mul(min_item_size) > self.remaining() as u64 {
             return Err(self.invalid(
                 name,
                 at,
                 format!(
-                    "{n} items of at least {min_item} bytes don't fit in the {} bytes left",
-                    self.left()
+                    "{count} items of at least {min_item_size} bytes don't fit in the {} bytes left",
+                    self.remaining()
                 ),
             ));
         }
-        Ok(n)
+        Ok(count)
     }
 
+    /// Checks that all the input has been read.
+    ///
+    /// # Errors
+    ///
     /// Returns [`Error::Invalid`] if any bytes remain, naming the field
     /// `trailing data` at the offset of the first unread byte.
     pub fn finish(&self) -> Result<()> {
-        if self.left() != 0 {
+        if self.remaining() != 0 {
             return Err(self.invalid(
                 "trailing data",
-                self.pos,
-                format!("{} bytes left over at the end", self.left()),
+                self.position,
+                format!("{} bytes left over at the end", self.remaining()),
             ));
         }
         Ok(())
     }
 }
 
-/// A little-endian encoder into a `Vec<u8>`.
-#[derive(Debug, Default)]
+/// Joins the enclosing records and `name` with dots, as in `meshes[2].vertex_count`.
+/// An empty `name` gives the path of the enclosing record itself.
+fn field_path(path: &[String], name: &str) -> String {
+    let mut joined = path.join(".");
+    if !name.is_empty() {
+        if !joined.is_empty() {
+            joined.push('.');
+        }
+        joined.push_str(name);
+    }
+    joined
+}
+
+/// Appends little-endian fields to a growable buffer.
+///
+/// Methods that append a field return the writer, so you can chain them. If one
+/// fails, it leaves the buffer unchanged. [`Writer::within`] keeps whatever was
+/// written before the error.
+#[derive(Debug)]
 pub struct Writer {
-    /// The bytes written so far.
-    pub out: Vec<u8>,
+    out: Vec<u8>,
+    format: &'static str,
+    path: Vec<String>,
 }
 
 impl Writer {
-    /// An empty writer.
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates an empty writer. Errors carry the `format` name.
+    pub fn new(format: &'static str) -> Self {
+        Self::with_capacity(format, 0)
     }
 
-    /// Creates an empty buffer with space for at least `capacity` bytes.
-    pub fn with_capacity(capacity: usize) -> Self {
+    /// Creates an empty writer with space for at least `capacity` bytes.
+    pub fn with_capacity(format: &'static str, capacity: usize) -> Self {
         Self {
             out: Vec::with_capacity(capacity),
+            format,
+            path: Vec::new(),
         }
     }
 
-    /// Borrows all encoded bytes.
+    /// Borrows the bytes written so far.
     pub fn as_slice(&self) -> &[u8] {
         &self.out
     }
 
-    /// Consumes the writer and returns its buffer without copying.
+    /// Returns the bytes written, without copying them.
     pub fn into_inner(self) -> Vec<u8> {
         self.out
     }
 
-    /// Appends bytes.
-    pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
-        self.out.extend_from_slice(b);
+    /// Runs `f` with `name` added to the field path of any error raised inside it,
+    /// like [`Reader::within`].
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from `f`. The path is restored, but bytes that `f`
+    /// already wrote stay in the buffer.
+    pub fn within<T>(
+        &mut self,
+        name: impl Into<String>,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.path.push(name.into());
+        let result = f(self);
+        self.path.pop();
+        result
+    }
+
+    /// Appends the bytes as they are, without a length.
+    pub fn bytes(&mut self, bytes: &[u8]) -> &mut Self {
+        self.out.extend_from_slice(bytes);
         self
     }
 
     /// Appends a byte.
-    pub fn u8(&mut self, v: u8) -> &mut Self {
-        self.bytes(&[v])
+    pub fn u8(&mut self, value: u8) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
     }
 
-    /// Appends the bytes verbatim and a NUL. Embedded NULs are preserved,
-    /// so [`Reader::cstr`] will stop at the first one.
-    pub fn cstr(&mut self, v: &[u8]) -> &mut Self {
-        self.bytes(v).u8(0)
+    /// Appends a signed byte.
+    pub fn i8(&mut self, value: i8) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
     }
 
     /// Appends a little-endian `u16`.
-    pub fn u16(&mut self, v: u16) -> &mut Self {
-        self.bytes(&v.to_le_bytes())
+    pub fn u16(&mut self, value: u16) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    /// Appends a little-endian `i16`.
+    pub fn i16(&mut self, value: i16) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
     }
 
     /// Appends a little-endian `u32`.
-    pub fn u32(&mut self, v: u32) -> &mut Self {
-        self.bytes(&v.to_le_bytes())
+    pub fn u32(&mut self, value: u32) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    /// Appends a little-endian `i32`.
+    pub fn i32(&mut self, value: i32) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
     }
 
     /// Appends a little-endian `u64`.
-    pub fn u64(&mut self, v: u64) -> &mut Self {
-        self.bytes(&v.to_le_bytes())
+    pub fn u64(&mut self, value: u64) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
     }
 
-    /// Writes the shortest unsigned encoding. Values above `2^30 - 1`
-    /// return [`Error::Invalid`] without changing the buffer. The error
-    /// carries the `format` and `field` names you pass.
-    pub fn uvar(&mut self, format: &'static str, field: &str, value: u32) -> Result<&mut Self> {
+    /// Appends a little-endian `i64`.
+    pub fn i64(&mut self, value: i64) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    /// Appends a little-endian `f32`.
+    pub fn f32(&mut self, value: f32) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    /// Appends a little-endian `f64`.
+    pub fn f64(&mut self, value: f64) -> &mut Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    /// Appends little-endian `f32`s, without a count.
+    pub fn f32s(&mut self, values: &[f32]) -> &mut Self {
+        for &value in values {
+            self.f32(value);
+        }
+        self
+    }
+
+    /// Appends the bytes and a NUL. Embedded NULs are kept, so
+    /// [`Reader::cstr`] will stop at the first one.
+    pub fn cstr(&mut self, bytes: &[u8]) -> &mut Self {
+        self.bytes(bytes).u8(0)
+    }
+
+    /// Appends an unsigned ForgeLight variable-length integer in the fewest bytes
+    /// that fit. See [the encoding](crate#how-the-integers-are-encoded).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if `value` is above `2^30 - 1`.
+    pub fn uvar(&mut self, name: &str, value: u32) -> Result<&mut Self> {
         if value >= 1 << 30 {
             let message = format!("{value} exceeds the uvar maximum of {}", (1 << 30) - 1);
-            return Err(self.invalid(format, field, message));
+            return Err(self.invalid(name, message));
         }
         let extra = [6, 14, 22]
             .iter()
@@ -388,15 +581,18 @@ impl Writer {
         Ok(self.bytes(&(value << 2 | extra as u32).to_le_bytes()[..=extra]))
     }
 
-    /// Writes the shortest signed encoding. Magnitudes above `2^29 - 1`
-    /// return [`Error::Invalid`] without changing the buffer. The error
-    /// carries the `format` and `field` names you pass.
-    pub fn svar(&mut self, format: &'static str, field: &str, value: i32) -> Result<&mut Self> {
+    /// Appends a signed ForgeLight variable-length integer in the fewest bytes
+    /// that fit. See [the encoding](crate#how-the-integers-are-encoded).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if the magnitude of `value` is above `2^29 - 1`.
+    pub fn svar(&mut self, name: &str, value: i32) -> Result<&mut Self> {
         let magnitude = value.unsigned_abs();
         if magnitude >= 1 << 29 {
             let max = (1 << 29) - 1;
             let message = format!("{value} is outside the svar range of -{max} to {max}");
-            return Err(self.invalid(format, field, message));
+            return Err(self.invalid(name, message));
         }
         let extra = [5, 13, 21]
             .iter()
@@ -407,41 +603,27 @@ impl Writer {
         ))
     }
 
-    fn invalid(&self, format: &'static str, field: &str, message: String) -> Error {
+    /// Appends how many items follow, as a little-endian `u32`, for
+    /// [`Reader::item_count`] to read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] if `count` is above [`u32::MAX`].
+    pub fn item_count(&mut self, name: &str, count: usize) -> Result<&mut Self> {
+        let count = u32::try_from(count)
+            .map_err(|_| self.invalid(name, format!("{count} doesn't fit in 32 bits")))?;
+        Ok(self.u32(count))
+    }
+
+    fn invalid(&self, name: &str, message: String) -> Error {
         Error::Invalid {
-            format,
-            field: field.into(),
+            format: self.format,
+            field: field_path(&self.path, name),
             offset: self.out.len(),
             message,
         }
     }
-
-    /// Appends a little-endian `f32`.
-    pub fn f32(&mut self, v: f32) -> &mut Self {
-        self.bytes(&v.to_le_bytes())
-    }
-
-    /// Appends little-endian `f32`s, without a count.
-    pub fn f32s(&mut self, v: &[f32]) -> &mut Self {
-        for x in v {
-            self.f32(*x);
-        }
-        self
-    }
-
-    /// Appends a length as a little-endian `u32`, for [`Reader::count`] to read.
-    ///
-    /// A length above [`u32::MAX`] returns [`Error::Invalid`] without changing
-    /// the buffer. The error carries the `format` and `field` names you pass.
-    pub fn len_u32(&mut self, format: &'static str, field: &str, n: usize) -> Result<&mut Self> {
-        let v = u32::try_from(n)
-            .map_err(|_| self.invalid(format, field, format!("{n} doesn't fit in 32 bits")))?;
-        Ok(self.u32(v))
-    }
 }
-
-/// Borrowed or owned bytes, for payloads that may be edited after parsing.
-pub type Bytes<'a> = Cow<'a, [u8]>;
 
 #[cfg(test)]
 mod tests {
@@ -452,15 +634,15 @@ mod tests {
     fn variable_integers_match_wire_examples() {
         for (bytes, value) in [(&[0x10][..], 4), (&[0x85, 0x0a], 673)] {
             assert_eq!(Reader::new("test", bytes).uvar("x").unwrap(), value);
-            let mut w = Writer::new();
-            w.uvar("test", "x", value).unwrap();
-            assert_eq!(&w.out[..], bytes);
+            let mut w = Writer::new("test");
+            w.uvar("x", value).unwrap();
+            assert_eq!(w.as_slice(), bytes);
         }
         for (bytes, value) in [(&[0x22, 0x03][..], 100), (&[0xeb, 0x04], -157)] {
             assert_eq!(Reader::new("test", bytes).svar("x").unwrap(), value);
-            let mut w = Writer::new();
-            w.svar("test", "x", value).unwrap();
-            assert_eq!(&w.out[..], bytes);
+            let mut w = Writer::new("test");
+            w.svar("x", value).unwrap();
+            assert_eq!(w.as_slice(), bytes);
         }
         assert!(
             Reader::new("test", &[0x85]).uvar("x").is_err(),
@@ -472,13 +654,13 @@ mod tests {
     fn errors_name_the_field_and_offset() {
         let mut r = Reader::new("test", &[1, 0, 0, 0, 9]);
         assert_eq!(r.u32("a").unwrap(), 1);
-        r.push("meshes[2]");
-        let e = r.u32("vertex_count").unwrap_err();
+        let e = r
+            .within("meshes[2]", |r| r.u32("vertex_count"))
+            .unwrap_err();
         assert_eq!(
             e.to_string(),
             "test: meshes[2].vertex_count at 0x4 needs 4 bytes, but only 1 are left"
         );
-        r.pop();
-        assert!(r.count("n", 4).is_err());
+        assert!(r.item_count("n", 4).is_err());
     }
 }

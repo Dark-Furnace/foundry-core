@@ -1,12 +1,15 @@
 # df-binio
 
-Read and write little-endian binary data in memory, with errors that name the
-field and byte offset. ForgeLight's variable-length integers are also supported.
+A small reader and writer for ForgeLight and other little-endian formats, with
+errors that name the field and byte offset.
 
-When a mesh header declares 8,000 vertices at 32 bytes each, `df-binio` checks
-that all 256,000 bytes are available and gives you a slice of the original
-buffer. If the stream is short, the error identifies the mesh, the field
-and the byte offset.
+When a parser misreads one field, everything after it is wrong too, and the
+failure often shows up much later. `df-binio` checks every read and reports the
+format, field and offset where it failed.
+
+```text
+demo: meshes[1].index_size at 0xc: 3, expected 2 or 4
+```
 
 ## When to use df-binio
 
@@ -14,13 +17,13 @@ For a few fixed-width numbers, Rust's `from_le_bytes` and `to_le_bytes`
 or the `byteorder` crate handle endian conversion. Use `df-binio` when
 several parsers would otherwise repeat the same checks and error handling.
 
-| Parsing task | What `df-binio` handles |
+| To read | Use |
 | --- | --- |
-| Load a model's vertex stream | `array` checks multiplication and bounds before borrowing the bytes. |
-| Read a list of bones | `count` checks that the minimum size of all entries fits before you allocate. |
-| Diagnose a malformed physics mesh or visibility volume | `within` adds the record index you supply to errors from nested reads. |
-| Decode a zone position | `f32s::<3>` reads three little-endian floats into a fixed-size array. |
-| Exchange movement updates | `uvar` and `svar` read and write ForgeLight's compact state and position fields. |
+| A block of same-sized items, such as vertices | `array` makes sure there's enough data, then returns it without copying. |
+| A list that starts with its length | `item_count` makes sure the list could fit in the remaining data, given its smallest possible item. |
+| Nested records | `within` adds the record's name to any error inside it. |
+| Vectors and matrices | `f32s` reads a fixed number of floats into an array. |
+| ForgeLight's variable-length integers | `uvar` and `svar` read and write them. |
 
 You still define the field order, supported versions and application limits.
 The [crate guide](https://docs.rs/df-binio/) shows how to combine these
@@ -49,7 +52,7 @@ Suppose a record starts with a four-byte signature followed by an ID and a name.
 use df_binio::{Reader, Writer};
 
 fn main() -> df_binio::Result<()> {
-    let mut writer = Writer::new();
+    let mut writer = Writer::new("demo");
     writer.bytes(b"DEMO").u32(42).cstr(b"Example");
 
     let mut reader = Reader::new("demo", writer.as_slice());
@@ -64,36 +67,63 @@ fn main() -> df_binio::Result<()> {
 }
 ```
 
-The reader borrows the name directly from the writer's buffer. Calling
-`finish()` checks that the parser consumed the entire input.
+`finish()` returns an error if any data is left unread.
 
 ## Locate malformed fields
 
-Suppose the third mesh in a model starts with a four-byte version followed by
-a four-byte vertex count. Only one byte of the count remains. Use `within`
-to include the mesh index in any error raised while reading the record.
+Suppose a file holds a list of meshes, and each one stores the size of its
+indices in bytes, then how many there are. Use `within` to name the mesh in any
+error raised while reading it, and `invalid` to report a value the format
+doesn't allow.
 
 ```rust
-use df_binio::Reader;
+use df_binio::{Reader, Result};
+
+struct Mesh {
+    index_size: u32,
+    index_count: u32,
+}
+
+fn read_meshes(data: &[u8]) -> Result<Vec<Mesh>> {
+    let mut reader = Reader::new("demo", data);
+    let mut meshes = Vec::new();
+    for i in 0..reader.item_count("mesh_count", 8)? {
+        // The name is only used in error messages.
+        let mesh = reader.within(format!("meshes[{i}]"), |reader| {
+            let at = reader.position();
+            let index_size = reader.u32("index_size")?;
+            if index_size != 2 && index_size != 4 {
+                let message = format!("{index_size}, expected 2 or 4");
+                return Err(reader.invalid("index_size", at, message));
+            }
+            let index_count = reader.u32("index_count")?;
+            Ok(Mesh { index_size, index_count })
+        })?;
+        meshes.push(mesh);
+    }
+    reader.finish()?;
+    Ok(meshes)
+}
 
 fn main() {
-    let data = [1, 0, 0, 0, 9];
-    let mut reader = Reader::new("demo", &data);
-    let error = reader
-        .within("meshes[2]", |reader| {
-            reader.u32("version")?;
-            reader.u32("vertex_count")
-        })
-        .unwrap_err();
-
-    println!("{error}");
+    let data = [
+        2, 0, 0, 0,              // mesh count
+        2, 0, 0, 0, 6, 0, 0, 0,  // first mesh
+        3, 0, 0, 0, 9, 0, 0, 0,  // second mesh, with a bad index size
+    ];
+    match read_meshes(&data) {
+        Ok(meshes) => {
+            for mesh in meshes {
+                println!("{} indices of {} bytes", mesh.index_count, mesh.index_size);
+            }
+        }
+        Err(error) => {
+            assert_eq!(error.to_string(),
+                "demo: meshes[1].index_size at 0xc: 3, expected 2 or 4");
+            println!("{error}");
+        }
+    }
 }
 ```
 
-```text
-demo: meshes[2].vertex_count at 0x4 needs 4 bytes, but only 1 are left
-```
-
-The field path `meshes[2].vertex_count` identifies the third mesh's vertex
-count. The offset `0x4` points to the start of the failed read, four bytes
-from the beginning of the input slice. In this example, that's the byte `9`.
+`meshes[1]` is the second mesh, and `0xc` is the offset of the bad value.

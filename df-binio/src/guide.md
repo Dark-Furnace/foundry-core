@@ -1,283 +1,138 @@
-Read and write little-endian binary data in memory, with errors that name the
-field and byte offset. This is useful for ForgeLight's variable-length integers.
+A small reader and writer for ForgeLight and other little-endian formats, with
+errors that name the field and byte offset. It works on data in memory and
+supports ForgeLight's variable-length integers.
 
-For a single integer, [`u32::from_le_bytes`] may be all you need. In a file
-with hundreds of nested records, you also need to check each read against
-the remaining input and know which record you were parsing when it failed.
-[`Reader`] handles both, so a short read gives you an error like this:
+Use this crate to write a parser by hand, when what you read next depends on
+what you've already read. If a struct definition can describe your format, a
+derive-based crate such as `binrw` or `deku` may need less code. For a few
+fixed-width numbers, [`u32::from_le_bytes`] is enough.
 
-```text
-demo: meshes[2].vertex_count at 0x4 needs 4 bytes, but only 1 are left
-```
+# Parse a model
 
-Choose the operation that matches your data.
-
-- Nested records: [`Reader::within`] adds the
-  [record name to errors](#locate-malformed-fields).
-- Fixed-size items: [`Reader::array`] [borrows the whole block](#borrow-a-vertex-stream)
-  after one check.
-- Restricted values: [`Reader::invalid`] [reports a value](#validate-field-values)
-  that your format doesn't allow.
-- Counted items: [`Reader::count`] [checks the count](#read-counted-sequences)
-  before you allocate.
-- ForgeLight packet fields: [`Reader::uvar`] and [`Reader::svar`] read
-  [variable-length integers](#forgelight-variable-length-integers).
-
-[`Reader`] checks that reads stay in bounds, and you check that the values
-make sense for your format.
-
-# Write and read a record
-
-```rust
-use df_binio::{Reader, Writer};
-
-let mut w = Writer::with_capacity(16);
-w.bytes(b"DEMO").u32(42).cstr(b"Example");
-let data = w.into_inner();
-let mut r = Reader::new("demo", &data);
-r.magic(b"DEMO")?;
-let id = r.u32("id")?;
-let name = r.cstr("name")?;
-r.finish()?;
-assert_eq!((id, name), (42, b"Example".as_slice()));
-# Ok::<(), df_binio::Error>(())
-```
-
-[`Reader::finish`] returns an error if any input is left unread.
-
-# Locate malformed fields
-
-Suppose you're parsing the third mesh in a model. Its record starts with a
-four-byte version followed by a four-byte vertex count. Only five bytes remain.
-
-```text
-Offset   00 01 02 03   04
-Bytes    01 00 00 00   09
-         | version |   | first byte of vertex count
-```
-
-Pass the mesh index to [`Reader::within`] so that a failed read identifies
-both the mesh and the field.
-
-```rust
-use df_binio::Reader;
-
-let mut r = Reader::new("demo", &[1, 0, 0, 0, 9]);
-let err = r.within("meshes[2]", |r| {
-    r.u32("version")?;
-    r.u32("vertex_count")
-}).unwrap_err();
-assert_eq!(err.to_string(),
-    "demo: meshes[2].vertex_count at 0x4 needs 4 bytes, but only 1 are left");
-assert_eq!(r.pos(), 4);
-# Ok::<(), df_binio::Error>(())
-```
-
-The offset counts from the start of the slice you passed to [`Reader::new`].
-If that slice is part of a larger file, add its starting offset to find the
-byte in the file.
-
-## Continue after an error
-
-A read that runs out of input leaves the cursor where it was, so you can try
-a shorter read at the same position. The exceptions are [`Reader::uvar`] and
-[`Reader::svar`], which keep the first byte if the bytes after it are missing.
-
-[`Reader::count`] and [`Reader::magic`] also advance past a value that they
-read in full and then reject.
-
-[`Reader::within`] restores the field path after an error but not the cursor,
-so reads that succeeded inside it stay consumed. If you call [`Reader::push`]
-and [`Reader::pop`] yourself, an early `?` skips the `pop` and later errors
-name the wrong record.
-
-# Borrow a vertex stream
-
-A model loader may need to pass a large vertex buffer to a renderer without
-decoding every vertex. In this simplified mesh record, a vertex count and a
-stride (bytes per vertex) precede the raw stream. A material ID follows it.
+This example is based on version 3 of ForgeLight's DME model format, cut down to
+its vertex data. Each mesh stores its stride (bytes per vertex), its vertex count
+and then the vertices.
 
 ```rust
 use df_binio::{Reader, Result};
 
-fn read_mesh(data: &[u8]) -> Result<(&[u8], u32)> {
-    let mut r = Reader::new("model", data);
-    let mesh = r.within("meshes[0]", |r| {
-        let count = r.u32("vertex_count")?;
-        let at = r.pos();
-        let stride = r.u32("stride")?;
-        if stride == 0 {
-            return Err(r.invalid("stride", at, "expected a nonzero stride"));
-        }
-        let vertices = r.array("vertices", count.into(), stride.into())?;
-        let material = r.u32("material_id")?;
-        Ok((vertices, material))
-    })?;
-    r.finish()?;
-    Ok(mesh)
-}
-
-let data = [
-    2, 0, 0, 0,  4, 0, 0, 0,  // two vertices, four bytes each
-    1, 2, 3, 4,  5, 6, 7, 8,  // vertex data
-    9, 0, 0, 0,               // material ID
-];
-let (vertices, material) = read_mesh(&data)?;
-assert_eq!(vertices, &data[8..16]);
-assert_eq!(material, 9);
-assert!(matches!(read_mesh(&data[..12]),
-    Err(df_binio::Error::Truncated { field, offset: 8, need: 8, left: 4, .. })
-        if field == "meshes[0].vertices"));
-# Ok::<(), df_binio::Error>(())
-```
-
-[`Reader::array`] checks the product of the count and stride for overflow,
-then checks that the bytes fit. The slice borrows from the input, so you can
-keep reading the next field while holding the slice. Use [`Bytes`] when
-the same model type also needs to hold edited data. Calling `to_mut()` on
-borrowed bytes copies them into an owned buffer on the first edit.
-
-The parser must still check which strides the vertex format permits.
-A wrong stride can fit in the input and shift the material ID to the wrong
-offset.
-
-# Validate field values
-
-Suppose the format reserves ID zero. Save the cursor position before reading
-the ID so that [`Reader::invalid`] points to its first byte. By the time you
-check the value, the cursor already points to the name.
-
-```rust
-use df_binio::{Reader, Result};
-
-fn read_id(r: &mut Reader<'_>) -> Result<u32> {
-    let at = r.pos();
-    let id = r.u32("id")?;
-    if id == 0 {
-        return Err(r.invalid("id", at, "zero is reserved"));
+fn read_model(data: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut r = Reader::new("dme", data);
+    r.magic(b"DMOD")?;
+    let at = r.position();
+    let version = r.u32("version")?;
+    if version != 3 {
+        return Err(r.invalid("version", at, format!("{version}, expected 3")));
     }
-    Ok(id)
+
+    let mut meshes = Vec::new();
+    for i in 0..r.item_count("mesh_count", 8)? {
+        // The name is only used in error messages.
+        let vertices = r.within(format!("meshes[{i}]"), |r| {
+            let stride = r.u32("stride")?;
+            let vertex_count = r.u32("vertex_count")?;
+            r.array("vertices", vertex_count.into(), stride.into())
+        })?;
+        meshes.push(vertices);
+    }
+    r.finish()?;
+    Ok(meshes)
 }
 
-let mut r = Reader::new("demo", b"DEMO\0\0\0\0Example\0");
-r.magic(b"DEMO")?;
-let err = read_id(&mut r).unwrap_err();
-assert_eq!(err.to_string(), "demo: id at 0x4: zero is reserved");
-assert_eq!(r.pos(), 8);
+let mut data = [
+    b'D', b'M', b'O', b'D',
+    3, 0, 0, 0,                             // version
+    1, 0, 0, 0,                             // mesh count
+    4, 0, 0, 0,                             // stride
+    3, 0, 0, 0,                             // vertex count
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,  // three vertices
+];
+assert_eq!(read_model(&data)?, [&data[20..]]);
+
+data[12] = 40; // a stride that's too large
+let err = read_model(&data).unwrap_err();
+assert_eq!(err.to_string(),
+    "dme: meshes[0].vertices at 0x14 needs 120 bytes, but only 12 are left");
 # Ok::<(), df_binio::Error>(())
 ```
 
-# Read counted sequences
+- [`Reader::item_count`] checks that the remaining bytes can hold that many items
+  of the minimum size you pass. Without it, a parser that has lost its place could
+  read garbage as the count and try to allocate gigabytes.
+- [`Reader::array`] checks `count * size` for overflow and bounds, then returns a
+  slice of the input without copying it.
+- [`Reader::within`] adds the record's name to any error raised inside it.
+- [`Reader::invalid`] reports a value your format doesn't allow. Save
+  [`Reader::position`] before the read so that the error points at the value.
+- [`Reader::finish`] returns an error if any input is left unread.
 
-A short file can claim to contain millions of IDs. Before allocating space,
-use [`Reader::count`] to check that the remaining bytes can hold at least
-the minimum encoded size of each item. Here each ID occupies two bytes.
-Even a valid file can exceed your memory budget, so this example also sets
-an application limit of 4,096 IDs.
+An error often means that the parser misread an earlier field, not that the file
+is damaged. Start at the field the error names and check the ones read before it.
+Offsets count from the start of the slice you passed to [`Reader::new`].
 
-```rust
-use df_binio::Reader;
+# Write a model
 
-let mut r = Reader::new("demo", &[2, 0, 0, 0, 42, 0, 99, 0]);
-let at = r.pos();
-let count = r.count("id_count", 2)?;
-if count > 4096 {
-    return Err(r.invalid("id_count", at, "too many IDs"));
-}
-let mut ids = Vec::with_capacity(count as usize);
-for i in 0..count {
-    ids.push(r.u16(&format!("ids[{i}]"))?);
-}
-r.finish()?;
-assert_eq!(ids, [42, 99]);
-# Ok::<(), df_binio::Error>(())
-```
-
-To write a counted sequence, use [`Writer::len_u32`]. Casting the length with
-`as u32` would silently truncate a length that doesn't fit. `len_u32` returns
-an error with the format and field names you pass.
-
-```rust
-use df_binio::{Reader, Writer};
-
-let ids = [42u16, 99];
-let mut w = Writer::new();
-w.len_u32("demo", "id_count", ids.len())?;
-for id in ids {
-    w.u16(id);
-}
-assert_eq!(w.as_slice(), &[2, 0, 0, 0, 42, 0, 99, 0]);
-assert_eq!(Reader::new("demo", w.as_slice()).count("id_count", 2)?, 2);
-# Ok::<(), df_binio::Error>(())
-```
-
-# ForgeLight variable-length integers
-
-A movement update can mix an unsigned state with signed position components.
-In this simplified payload, each field takes one to four bytes. Using a
-fixed-width `u32` for the state would consume part of the position.
-
-```rust
-use df_binio::{Reader, Writer};
-
-let mut w = Writer::new();
-w.uvar("movement", "state", 4)?;
-for (field, component) in [("position.x", 100), ("position.y", -157), ("position.z", 0)] {
-    w.svar("movement", field, component)?;
-}
-
-let mut r = Reader::new("movement", w.as_slice());
-let state = r.uvar("state")?;
-let position = r.within("position", |r| {
-    Ok([r.svar("x")?, r.svar("y")?, r.svar("z")?])
-})?;
-r.finish()?;
-assert_eq!((state, position), (4, [100, -157, 0]));
-# Ok::<(), df_binio::Error>(())
-```
-
-Both writer methods return a [`Result`] because the encoding holds fewer
-bits than the Rust input types. The error carries the format and field names
-you pass. Propagate it with `?` so the caller can discard an incomplete packet.
-
-## Wire layout
-
-Read the first byte to determine the total width, then interpret all bytes together
-as one little-endian word. These encodings differ from LEB128.
-
-- [`Reader::uvar`] uses bits 0–1 for the number of additional bytes.
-  Shift the word right by two to obtain the value.
-- [`Reader::svar`] uses bit 0 for the sign (1 means negative) and bits 1–2
-  for the additional byte count. Shift right by three to obtain the magnitude.
-
-| Bytes | Unsigned bits | Magnitude bits |
-| --- | --- | --- |
-| 1 | 6 | 5 |
-| 2 | 14 | 13 |
-| 3 | 22 | 21 |
-| 4 | 30 | 29 |
-
-Readers accept longer encodings and decode negative zero as zero.
-Writers use the shortest width and reject unsigned values above 1,073,741,823
-or signed magnitudes above 536,870,911 before appending any bytes.
+[`Writer`] appends fields in the order you write them. This writes the model
+from the example above.
 
 ```rust
 use df_binio::Writer;
 
-let mut w = Writer::new();
-w.uvar("demo", "a", 4)?
-    .uvar("demo", "b", 673)?
-    .svar("demo", "c", 100)?
-    .svar("demo", "d", -157)?;
-assert_eq!(w.as_slice(), &[
-    0x10,       // unsigned 4
-    0x85, 0x0a, // unsigned 673
-    0x22, 0x03, // signed 100
-    0xeb, 0x04, // signed -157
-]);
+let vertices = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+let stride = 4;
+
+let mut w = Writer::new("dme");
+w.bytes(b"DMOD")
+    .u32(3)  // version
+    .u32(1); // mesh count
+w.within("meshes[0]", |w| {
+    w.u32(stride)
+        .item_count("vertex_count", vertices.len() / stride as usize)?
+        .bytes(&vertices);
+    Ok(())
+})?;
+assert_eq!(w.as_slice().len(), 32);
 # Ok::<(), df_binio::Error>(())
 ```
 
-For example, 673 needs more than six bits, so the writer uses two bytes.
-Shift 673 left by two bits and set the low bits to `01` for one additional
-byte. The result is `0x0a85`, stored in little-endian order as `85 0a`.
+[`Writer::item_count`] returns an error if the count doesn't fit in 32 bits, where
+`as u32` would silently truncate it. [`Writer::within`] names the record in that
+error, as it does for [`Reader`].
+
+# ForgeLight variable-length integers
+
+Some ForgeLight packet fields, such as the state in a movement update, take one
+to four bytes depending on their value. Use `uvar` for unsigned fields and `svar`
+for signed ones.
+
+```rust
+use df_binio::{Reader, Writer};
+
+let mut w = Writer::new("movement");
+w.uvar("state", 673)?.svar("speed", -157)?;
+assert_eq!(w.as_slice(), &[0x85, 0x0a, 0xeb, 0x04]);
+
+let mut r = Reader::new("movement", w.as_slice());
+assert_eq!(r.uvar("state")?, 673);
+assert_eq!(r.svar("speed")?, -157);
+# Ok::<(), df_binio::Error>(())
+```
+
+## How the integers are encoded
+
+You only need this to read a packet by hand or to write your own decoder. The
+lowest bits of the first byte say how many more bytes follow, from zero to three.
+All the bytes together form one little-endian number, with the value in the bits
+above those.
+
+| Type | Lowest bits | Value | Limit |
+| --- | --- | --- | --- |
+| `uvar` | Bits 0–1: extra bytes | Shift right by 2 | 1,073,741,823 |
+| `svar` | Bit 0: 1 if negative, bits 1–2: extra bytes | Shift right by 3 | ±536,870,911 |
+
+For example, the state above is stored as `85 0a`, or `0x0a85`. Its lowest two
+bits are `01`, so one more byte follows the first, and `0x0a85 >> 2` is 673.
+
+[`Writer::uvar`] and [`Writer::svar`] use the fewest bytes that fit and return an
+error for values past the limit. [`Reader::uvar`] and [`Reader::svar`] also accept
+longer encodings.
