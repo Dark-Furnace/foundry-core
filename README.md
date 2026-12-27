@@ -48,7 +48,7 @@ needs a clean checkout, so commit first or add `--allow-dirty`.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RUSTDOCFLAGS=-Dwarnings cargo doc --workspace --no-deps --locked
-cargo package --workspace
+cargo package --workspace --locked
 ```
 
 In PowerShell, run `$env:RUSTDOCFLAGS = "-Dwarnings"` first, then the
