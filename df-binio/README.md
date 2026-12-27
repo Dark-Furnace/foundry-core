@@ -1,7 +1,9 @@
 # df-binio
 
-Read and write little-endian game assets and ForgeLight packets. When a
-mesh header declares 8,000 vertices at 32 bytes each, `df-binio` checks
+Read and write little-endian binary data in memory, with errors that name the
+field and byte offset. ForgeLight's variable-length integers are also supported.
+
+When a mesh header declares 8,000 vertices at 32 bytes each, `df-binio` checks
 that all 256,000 bytes are available and gives you a slice of the original
 buffer. If the stream is short, the error identifies the mesh, the field
 and the byte offset.

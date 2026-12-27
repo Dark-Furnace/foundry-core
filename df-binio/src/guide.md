@@ -1,25 +1,30 @@
-Read and write little-endian game assets and ForgeLight packets.
+Read and write little-endian binary data in memory, with errors that name the
+field and byte offset. This is useful for ForgeLight's variable-length integers.
 
 For a single integer, [`u32::from_le_bytes`] may be all you need. In a file
 with hundreds of nested records, you also need to check each read against
-the remaining input and track which record you were parsing when it failed.
-[`Reader`] handles those checks and combines the names you supply into a
-**field path** such as `meshes[2].vertex_count` (the third mesh's vertex count).
-The **byte offset** tells you where to look in the input slice, starting at zero.
+the remaining input and know which record you were parsing when it failed.
+[`Reader`] handles both, so a short read gives you an error like this:
 
-Choose the operation that matches what the format tells you about the data.
+```text
+demo: meshes[2].vertex_count at 0x4 needs 4 bytes, but only 1 are left
+```
 
-- For a fixed stride, [borrow a vertex stream](#borrow-a-vertex-stream)
-  with one check for the entire block.
-- For variable-size records, [check the count](#read-counted-sequences)
-  before allocating, then validate each item as you read it.
-- For nested records, [attach the record index](#locate-malformed-fields)
-  so callers can report failures without rebuilding the field path.
-- For packet fields whose width depends on their value, use
-  [ForgeLight variable-length integers](#forgelight-variable-length-integers).
+Choose the operation that matches your data.
 
-You specify the field order, validation rules and padding. [`Writer`]
-appends the fields in the order you write them.
+- Nested records: [`Reader::within`] adds the
+  [record name to errors](#locate-malformed-fields).
+- Fixed-size items: [`Reader::array`] [borrows the whole block](#borrow-a-vertex-stream)
+  after one check.
+- Restricted values: [`Reader::invalid`] [reports a value](#validate-field-values)
+  that your format doesn't allow.
+- Counted items: [`Reader::count`] [checks the count](#read-counted-sequences)
+  before you allocate.
+- ForgeLight packet fields: [`Reader::uvar`] and [`Reader::svar`] read
+  [variable-length integers](#forgelight-variable-length-integers).
+
+[`Reader`] checks that reads stay in bounds, and you check that the values
+make sense for your format.
 
 # Write and read a record
 
@@ -38,9 +43,53 @@ assert_eq!((id, name), (42, b"Example".as_slice()));
 # Ok::<(), df_binio::Error>(())
 ```
 
-The name borrows its bytes from `data`, so reading it requires no allocation.
-Use `name.to_vec()` if the name must outlive the input. To display it as text,
-decode the bytes using the encoding specified by the format.
+[`Reader::finish`] returns an error if any input is left unread.
+
+# Locate malformed fields
+
+Suppose you're parsing the third mesh in a model. Its record starts with a
+four-byte version followed by a four-byte vertex count. Only five bytes remain.
+
+```text
+Offset   00 01 02 03   04
+Bytes    01 00 00 00   09
+         | version |   | first byte of vertex count
+```
+
+Pass the mesh index to [`Reader::within`] so that a failed read identifies
+both the mesh and the field.
+
+```rust
+use df_binio::Reader;
+
+let mut r = Reader::new("demo", &[1, 0, 0, 0, 9]);
+let err = r.within("meshes[2]", |r| {
+    r.u32("version")?;
+    r.u32("vertex_count")
+}).unwrap_err();
+assert_eq!(err.to_string(),
+    "demo: meshes[2].vertex_count at 0x4 needs 4 bytes, but only 1 are left");
+assert_eq!(r.pos(), 4);
+# Ok::<(), df_binio::Error>(())
+```
+
+The offset counts from the start of the slice you passed to [`Reader::new`].
+If that slice is part of a larger file, add its starting offset to find the
+byte in the file.
+
+## Continue after an error
+
+A read that runs out of input leaves the cursor where it was, so you can try
+a shorter read at the same position. The exceptions are [`Reader::uvar`] and
+[`Reader::svar`], which keep the first byte if the bytes after it are missing.
+
+[`Reader::count`] and [`Reader::magic`] also advance past a value that they
+read in full and then reject.
+
+[`Reader::within`] restores the field path after an error but not the cursor,
+so reads that succeeded inside it stay consumed. If you call [`Reader::push`]
+and [`Reader::pop`] yourself, an early `?` skips the `pop` and later errors
+name the wrong record.
 
 # Borrow a vertex stream
 
@@ -49,9 +98,9 @@ decoding every vertex. In this simplified mesh record, a vertex count and a
 stride (bytes per vertex) precede the raw stream. A material ID follows it.
 
 ```rust
-use df_binio::{Bytes, Reader, Result};
+use df_binio::{Reader, Result};
 
-fn read_mesh(data: &[u8]) -> Result<(Bytes<'_>, u32)> {
+fn read_mesh(data: &[u8]) -> Result<(&[u8], u32)> {
     let mut r = Reader::new("model", data);
     let mesh = r.within("meshes[0]", |r| {
         let count = r.u32("vertex_count")?;
@@ -62,7 +111,7 @@ fn read_mesh(data: &[u8]) -> Result<(Bytes<'_>, u32)> {
         }
         let vertices = r.array("vertices", count.into(), stride.into())?;
         let material = r.u32("material_id")?;
-        Ok((Bytes::Borrowed(vertices), material))
+        Ok((vertices, material))
     })?;
     r.finish()?;
     Ok(mesh)
@@ -74,7 +123,7 @@ let data = [
     9, 0, 0, 0,               // material ID
 ];
 let (vertices, material) = read_mesh(&data)?;
-assert_eq!(vertices.as_ref(), &data[8..16]);
+assert_eq!(vertices, &data[8..16]);
 assert_eq!(material, 9);
 assert!(matches!(read_mesh(&data[..12]),
     Err(df_binio::Error::Truncated { field, offset: 8, need: 8, left: 4, .. })
@@ -161,54 +210,6 @@ assert_eq!(w.as_slice(), &[2, 0, 0, 0, 42, 0, 99, 0]);
 assert_eq!(Reader::new("demo", w.as_slice()).count("id_count", 2)?, 2);
 # Ok::<(), df_binio::Error>(())
 ```
-
-# Locate malformed fields
-
-Suppose you're parsing the third mesh in a model. Its record starts with a
-four-byte version followed by a four-byte vertex count. Only five bytes remain.
-
-```text
-Offset   00 01 02 03   04
-Bytes    01 00 00 00   09
-         | version |   | first byte of vertex count
-```
-
-Pass the mesh index to [`Reader::within`] so that a failed read identifies
-both the mesh and the field.
-
-```rust
-use df_binio::Reader;
-
-let mut r = Reader::new("demo", &[1, 0, 0, 0, 9]);
-let err = r.within("meshes[2]", |r| {
-    r.u32("version")?;
-    r.u32("vertex_count")
-}).unwrap_err();
-assert_eq!(err.to_string(),
-    "demo: meshes[2].vertex_count at 0x4 needs 4 bytes, but only 1 are left");
-assert_eq!(r.pos(), 4);
-# Ok::<(), df_binio::Error>(())
-```
-
-To investigate `meshes[2].vertex_count`, go to offset `0x4` in the input.
-If you passed a slice of a larger file, add the slice's starting offset to
-find the byte in a hex editor. Here you'll see `09` with three bytes missing.
-If the file looks complete, check the widths and counts of earlier fields.
-A mistake there can shift the cursor long before a read fails.
-
-## Continue after an error
-
-A read that runs out of input leaves the cursor where it was, so you can try
-a shorter read at the same position. There are three exceptions.
-
-- [`Reader::uvar`] and [`Reader::svar`] keep the first byte if the bytes after it are missing.
-- [`Reader::count`] advances past a count that it rejects as too large.
-- [`Reader::magic`] advances past a signature that doesn't match.
-
-[`Reader::within`] restores the field path after an error but not the cursor,
-so reads that succeeded inside it stay consumed. If you call [`Reader::push`]
-and [`Reader::pop`] yourself, an early `?` skips the `pop` and later errors
-name the wrong record.
 
 # ForgeLight variable-length integers
 
