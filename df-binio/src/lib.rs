@@ -101,6 +101,7 @@ impl fmt::Debug for Reader<'_> {
 
 impl<'a> Reader<'a> {
     /// Creates a reader at the start of `data`. Errors carry the `format` name.
+    #[must_use]
     pub fn new(format: &'static str, data: &'a [u8]) -> Self {
         Reader {
             data,
@@ -111,16 +112,19 @@ impl<'a> Reader<'a> {
     }
 
     /// The offset of the next byte to read, from the start of the input.
+    #[must_use]
     pub fn position(&self) -> usize {
         self.position
     }
 
     /// The number of bytes left to read.
+    #[must_use]
     pub fn remaining(&self) -> usize {
         self.data.len() - self.position
     }
 
     /// The whole input, including bytes already read.
+    #[must_use]
     pub fn data(&self) -> &'a [u8] {
         self.data
     }
@@ -452,11 +456,13 @@ pub struct Writer {
 
 impl Writer {
     /// Creates an empty writer. Errors carry the `format` name.
+    #[must_use]
     pub fn new(format: &'static str) -> Self {
         Self::with_capacity(format, 0)
     }
 
     /// Creates an empty writer with space for at least `capacity` bytes.
+    #[must_use]
     pub fn with_capacity(format: &'static str, capacity: usize) -> Self {
         Self {
             out: Vec::with_capacity(capacity),
@@ -466,11 +472,13 @@ impl Writer {
     }
 
     /// Borrows the bytes written so far.
+    #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         &self.out
     }
 
     /// Returns the bytes written, without copying them.
+    #[must_use]
     pub fn into_inner(self) -> Vec<u8> {
         self.out
     }

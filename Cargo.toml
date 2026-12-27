@@ -12,5 +12,11 @@ license = "GPL-3.0-or-later"
 unsafe_code = "forbid"
 missing_docs = "deny"
 
+[workspace.lints.clippy]
+cast_lossless = "deny"
+missing_errors_doc = "deny"
+missing_panics_doc = "deny"
+must_use_candidate = "deny"
+
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
