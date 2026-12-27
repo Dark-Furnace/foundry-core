@@ -16,7 +16,13 @@ and then the vertices.
 ```rust
 use df_binio::{Reader, Result};
 
-fn read_model(data: &[u8]) -> Result<Vec<&[u8]>> {
+#[derive(Debug)]
+struct Mesh<'a> {
+    stride: u32,
+    vertices: &'a [u8],
+}
+
+fn read_model(data: &[u8]) -> Result<Vec<Mesh<'_>>> {
     let mut r = Reader::new("dme", data);
     r.magic(b"DMOD")?;
     let at = r.position();
@@ -28,12 +34,13 @@ fn read_model(data: &[u8]) -> Result<Vec<&[u8]>> {
     let mut meshes = Vec::new();
     for i in 0..r.item_count("mesh_count", 8)? {
         // The name is only used in error messages.
-        let vertices = r.within(format!("meshes[{i}]"), |r| {
+        let mesh = r.within(format!("meshes[{i}]"), |r| {
             let stride = r.u32("stride")?;
             let vertex_count = r.u32("vertex_count")?;
-            r.array("vertices", vertex_count.into(), stride.into())
+            let vertices = r.array("vertices", vertex_count.into(), stride.into())?;
+            Ok(Mesh { stride, vertices })
         })?;
-        meshes.push(vertices);
+        meshes.push(mesh);
     }
     r.finish()?;
     Ok(meshes)
@@ -47,7 +54,9 @@ let mut data = [
     3, 0, 0, 0,                             // vertex count
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,  // three vertices
 ];
-assert_eq!(read_model(&data)?, [&data[20..]]);
+let meshes = read_model(&data)?;
+assert_eq!(meshes[0].stride, 4);
+assert_eq!(meshes[0].vertices, &data[20..]);
 
 data[12] = 40; // a stride that's too large
 let err = read_model(&data).unwrap_err();
