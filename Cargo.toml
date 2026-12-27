@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["df-binio", "df-hashes"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+repository = "https://github.com/Dark-Furnace/foundry-core"
+license = "GPL-3.0-or-later"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
