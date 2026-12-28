@@ -46,6 +46,15 @@ static CRC32C_TABLE: [u32; 256] = narrow(reflected_table(0x82F6_3B78));
 ///
 /// Accepts a string or raw bytes. Pass names that aren't valid UTF-8 as bytes,
 /// because a lossy conversion to a string changes the hash.
+///
+/// # Examples
+///
+/// ```
+/// use df_hashes::pack2_name_hash;
+///
+/// assert_eq!(pack2_name_hash("Amerish.zone"), 0xd0c4_4057_384e_6d54);
+/// assert_eq!(pack2_name_hash(b"AMERISH.ZONE"), 0xd0c4_4057_384e_6d54);
+/// ```
 #[must_use]
 pub fn pack2_name_hash(name: impl AsRef<[u8]>) -> u64 {
     let mut c = !0u64;
@@ -70,6 +79,12 @@ fn crc32_with(table: &[u32; 256], crc: u32, bytes: &[u8]) -> u32 {
 ///
 /// For Pack2 entries with bit 4 of `zipFlag` clear, pass the bytes as stored.
 /// When bit 4 is set, use [`pack2_data_hash`].
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(df_hashes::crc32(b"123456789"), 0xcbf4_3926);
+/// ```
 #[must_use]
 pub fn crc32(bytes: &[u8]) -> u32 {
     crc32_with(&CRC32_TABLE, 0, bytes)
@@ -80,6 +95,18 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// Start with zero and pass each result unchanged into the next call.
 /// The final result matches [`crc32`] on the concatenated chunks. This works
 /// like passing a previous checksum to zlib's `crc32()`.
+///
+/// # Examples
+///
+/// ```
+/// use df_hashes::{crc32, crc32_update};
+///
+/// let mut checksum = 0;
+/// for chunk in [b"first ", b"second"] {
+///     checksum = crc32_update(checksum, chunk);
+/// }
+/// assert_eq!(checksum, crc32(b"first second"));
+/// ```
 #[must_use]
 pub fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
     crc32_with(&CRC32_TABLE, crc, bytes)
@@ -89,6 +116,12 @@ pub fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
 ///
 /// Use [`pack2_data_hash`] to include the name hash for Pack2 entries with
 /// bit 4 of `zipFlag` set.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(df_hashes::crc32c(b"123456789"), 0xe306_9283);
+/// ```
 #[must_use]
 pub fn crc32c(bytes: &[u8]) -> u32 {
     crc32c_update(0, bytes)
@@ -98,6 +131,18 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 ///
 /// Start with zero and pass each result unchanged into the next call.
 /// The final result matches [`crc32c`] on the concatenated chunks.
+///
+/// # Examples
+///
+/// ```
+/// use df_hashes::{crc32c, crc32c_update};
+///
+/// let mut checksum = 0;
+/// for chunk in [b"first ", b"second"] {
+///     checksum = crc32c_update(checksum, chunk);
+/// }
+/// assert_eq!(checksum, crc32c(b"first second"));
+/// ```
 #[must_use]
 pub fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
     crc32_with(&CRC32C_TABLE, crc, bytes)
@@ -110,6 +155,15 @@ pub fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
 /// include the eight-byte compression prefix and complete zlib stream.
 ///
 /// For entries with bit 4 clear (`0x00` or `0x01`), use [`crc32`] on the stored bytes alone.
+///
+/// # Examples
+///
+/// ```
+/// use df_hashes::{pack2_data_hash, pack2_name_hash};
+///
+/// let name_hash = pack2_name_hash("Amerish.zone");
+/// assert_eq!(pack2_data_hash(name_hash, b"example"), 0xc23e_905c);
+/// ```
 #[must_use]
 pub fn pack2_data_hash(name_hash: u64, stored: &[u8]) -> u32 {
     crc32c_update(crc32c(&name_hash.to_le_bytes()), stored)
@@ -122,6 +176,15 @@ pub fn pack2_data_hash(name_hash: u64, stored: &[u8]) -> u32 {
 /// shifts can produce different results for the same bytes.
 ///
 /// Accepts a string or raw bytes. For DMAT texture names, use [`jenkins_oaat_upper`].
+///
+/// # Examples
+///
+/// ```
+/// use df_hashes::jenkins_oaat;
+///
+/// assert_eq!(jenkins_oaat("AOEnable"), 0x658d_4146);
+/// assert_ne!(jenkins_oaat("AOENABLE"), 0x658d_4146);
+/// ```
 #[must_use]
 pub fn jenkins_oaat(name: impl AsRef<[u8]>) -> u32 {
     oaat(name.as_ref().iter().copied())
@@ -143,6 +206,14 @@ fn oaat(bytes: impl Iterator<Item = u8>) -> u32 {
 /// Computes a DMAT texture identifier by uppercasing ASCII letters before [`jenkins_oaat`].
 ///
 /// Accepts a string or raw bytes, like [`pack2_name_hash`].
+///
+/// # Examples
+///
+/// ```
+/// use df_hashes::{jenkins_oaat, jenkins_oaat_upper};
+///
+/// assert_eq!(jenkins_oaat_upper("wood.dds"), jenkins_oaat("WOOD.DDS"));
+/// ```
 #[must_use]
 pub fn jenkins_oaat_upper(name: impl AsRef<[u8]>) -> u32 {
     oaat(name.as_ref().iter().map(|b| b.to_ascii_uppercase()))
@@ -151,6 +222,12 @@ pub fn jenkins_oaat_upper(name: impl AsRef<[u8]>) -> u32 {
 /// Computes Bob Jenkins' lookup2 hash (`hash()` in `lookup2.c`, 1996) with seed zero.
 ///
 /// Accepts a string or raw bytes. For numeric string IDs, use [`locale_hash`] to construct the locale key input.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(df_hashes::jenkins_lookup2("Global.Text.300"), 2_606_834_234);
+/// ```
 #[must_use]
 pub fn jenkins_lookup2(key: impl AsRef<[u8]>) -> u32 {
     fn mix(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
@@ -192,6 +269,15 @@ pub fn jenkins_lookup2(key: impl AsRef<[u8]>) -> u32 {
 ///
 /// For example, ID `318` is hashed as the ASCII bytes of `Global.Text.318`
 /// using [`jenkins_lookup2`] with seed zero.
+///
+/// # Examples
+///
+/// ```
+/// use df_hashes::{jenkins_lookup2, locale_hash};
+///
+/// assert_eq!(locale_hash(318), 3_335_246_055);
+/// assert_eq!(locale_hash(318), jenkins_lookup2("Global.Text.318"));
+/// ```
 #[must_use]
 pub fn locale_hash(id: u32) -> u32 {
     jenkins_lookup2(format!("Global.Text.{id}"))

@@ -17,6 +17,7 @@ hashes. These functions handle those details for you.
 | Find a material definition or shader parameter | [`jenkins_oaat`] | Name, case-sensitive |
 | Find a DMAT texture | [`jenkins_oaat_upper`] | Texture name |
 | Look up a localized string | [`locale_hash`] | Numeric string ID |
+| Compute a plain lookup2 hash | [`jenkins_lookup2`] | Key, case-sensitive |
 
 # Find an asset by name
 

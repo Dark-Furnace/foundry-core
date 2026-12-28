@@ -17,6 +17,20 @@ struct ReadmeDoctests;
 /// or output buffer. A compound read can fail partway through a field.
 /// For example, a short variable-length integer payload reports the offset
 /// immediately after its header.
+///
+/// # Examples
+///
+/// ```
+/// use df_binio::{Error, Reader};
+///
+/// let err = Reader::new("demo", &[1, 2]).u32("id").unwrap_err();
+/// assert_eq!(err.to_string(), "demo: id at 0x0 needs 4 bytes, but only 2 are left");
+///
+/// match err {
+///     Error::Truncated { need, left, .. } => assert_eq!((need, left), (4, 2)),
+///     other => panic!("unexpected error: {other}"),
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
@@ -71,7 +85,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A result with [`Error`].
+/// The result of an operation that can fail with this crate's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Reads little-endian fields from a byte slice.
@@ -80,6 +94,18 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// except that [`Reader::uvar`] and [`Reader::svar`] keep the first byte once
 /// they have read it. [`Reader::item_count`] and [`Reader::magic`] also advance past
 /// a value they read in full and then reject with [`Error::Invalid`].
+///
+/// # Examples
+///
+/// ```
+/// use df_binio::Reader;
+///
+/// let mut r = Reader::new("demo", &[42, 0, 0, 0, b'H', b'i', 0]);
+/// assert_eq!(r.u32("id")?, 42);
+/// assert_eq!(r.cstr("name")?, b"Hi");
+/// r.finish()?;
+/// # Ok::<(), df_binio::Error>(())
+/// ```
 pub struct Reader<'a> {
     data: &'a [u8],
     position: usize,
@@ -100,7 +126,10 @@ impl fmt::Debug for Reader<'_> {
 }
 
 impl<'a> Reader<'a> {
-    /// Creates a reader at the start of `data`. Errors carry the `format` name.
+    /// Creates a reader at the start of `data`.
+    ///
+    /// `format` is a label for error messages, such as `"dme"`. It doesn't affect
+    /// how the data is read.
     #[must_use]
     pub fn new(format: &'static str, data: &'a [u8]) -> Self {
         Reader {
@@ -129,7 +158,10 @@ impl<'a> Reader<'a> {
         self.data
     }
 
-    /// Runs `f` with `name` added to the field path of any error raised inside it.
+    /// Reads a record with `f`, adding `name` to the field path of any error.
+    ///
+    /// Use this for nested or repeated records, so that an error says which one
+    /// failed: `meshes[2].vertex_count` rather than `vertex_count`.
     ///
     /// If the record is a single value, pass an empty field name to the read
     /// inside `f`. Errors then name the record alone, as in `name_hashes[3]`.
@@ -138,6 +170,19 @@ impl<'a> Reader<'a> {
     ///
     /// Returns any error from `f`. The path is restored, but the cursor stays
     /// after the last successful read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use df_binio::Reader;
+    ///
+    /// let mut r = Reader::new("demo", &[1, 2]);
+    /// let err = r.within("meshes[0]", |r| r.u32("stride")).unwrap_err();
+    /// assert_eq!(
+    ///     err.to_string(),
+    ///     "demo: meshes[0].stride at 0x0 needs 4 bytes, but only 2 are left"
+    /// );
+    /// ```
     pub fn within<T>(
         &mut self,
         name: impl Into<String>,
@@ -149,7 +194,24 @@ impl<'a> Reader<'a> {
         result
     }
 
-    /// Creates an [`Error::Invalid`] for the field at `offset`.
+    /// Creates an [`Error::Invalid`] for a value your format doesn't allow.
+    ///
+    /// `name` is the field that holds the bad value, and `offset` is where that
+    /// field starts. Reading a field moves the cursor past it, so save
+    /// [`Reader::position`] before the read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use df_binio::Reader;
+    ///
+    /// let mut r = Reader::new("demo", &[7]);
+    /// let at = r.position();
+    /// let version = r.u8("version")?;
+    /// let err = r.invalid("version", at, format!("{version}, expected 3"));
+    /// assert_eq!(err.to_string(), "demo: version at 0x0: 7, expected 3");
+    /// # Ok::<(), df_binio::Error>(())
+    /// ```
     pub fn invalid(&self, name: &str, offset: usize, message: impl Into<String>) -> Error {
         Error::Invalid {
             format: self.format,
@@ -179,12 +241,34 @@ impl<'a> Reader<'a> {
         Ok(&self.data[start..self.position])
     }
 
-    /// Borrows `count` × `size` bytes from the input.
+    /// Borrows a block of `count` items that are `size` bytes each.
+    ///
+    /// Use this for same-sized items such as vertices, when the input gives their
+    /// count or size. It returns their raw bytes without copying or decoding them.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] if the multiplication overflows, or
     /// [`Error::Truncated`] if too few bytes remain. Neither advances.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use df_binio::Reader;
+    ///
+    /// let data = [
+    ///     10, 11, 12, // first vertex
+    ///     20, 21, 22, // second vertex
+    ///     99,         // flags, a separate field
+    /// ];
+    /// let mut r = Reader::new("demo", &data);
+    ///
+    /// // Two vertices of three bytes each.
+    /// let vertices = r.array("vertices", 2, 3)?;
+    /// assert_eq!(vertices, &data[..6]);
+    /// assert_eq!(r.u8("flags")?, 99);
+    /// # Ok::<(), df_binio::Error>(())
+    /// ```
     pub fn array(&mut self, name: &str, count: u64, size: u64) -> Result<&'a [u8]> {
         match count.checked_mul(size) {
             Some(n) => self.bytes(name, n),
@@ -310,8 +394,9 @@ impl<'a> Reader<'a> {
         }))
     }
 
-    /// Borrows the bytes of a NUL-terminated string, without the NUL, and
-    /// advances past the NUL. The bytes aren't checked for valid UTF-8.
+    /// Borrows the bytes of a NUL-terminated string, without the NUL.
+    ///
+    /// Advances past the NUL. The bytes aren't checked for valid UTF-8.
     ///
     /// # Errors
     ///
@@ -325,8 +410,9 @@ impl<'a> Reader<'a> {
         Ok(&rest[..end])
     }
 
-    /// Reads an unsigned ForgeLight variable-length integer of one to four bytes.
-    /// See [the encoding](crate#how-the-integers-are-encoded).
+    /// Reads an unsigned ForgeLight variable-length integer.
+    ///
+    /// It takes one to four bytes. See [the encoding](crate#how-the-integers-are-encoded).
     ///
     /// # Errors
     ///
@@ -337,8 +423,9 @@ impl<'a> Reader<'a> {
         Ok(self.after(name, first, first & 3)? >> 2)
     }
 
-    /// Reads a signed ForgeLight variable-length integer of one to four bytes.
-    /// See [the encoding](crate#how-the-integers-are-encoded).
+    /// Reads a signed ForgeLight variable-length integer.
+    ///
+    /// It takes one to four bytes. See [the encoding](crate#how-the-integers-are-encoded).
     ///
     /// # Errors
     ///
@@ -367,6 +454,19 @@ impl<'a> Reader<'a> {
     ///
     /// Returns [`Error::Truncated`] without advancing if too few bytes remain, or
     /// [`Error::Invalid`] after consuming a signature that doesn't match.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use df_binio::Reader;
+    ///
+    /// let mut r = Reader::new("demo", b"DEMO");
+    /// r.magic(b"DEMO")?;
+    ///
+    /// let err = Reader::new("demo", b"JUNK").magic(b"DEMO").unwrap_err();
+    /// assert_eq!(err.to_string(), r#"demo: magic at 0x0: found "JUNK", expected "DEMO""#);
+    /// # Ok::<(), df_binio::Error>(())
+    /// ```
     pub fn magic(&mut self, expected: &[u8]) -> Result<()> {
         let at = self.position;
         let got = self.bytes("magic", expected.len() as u64)?;
@@ -384,9 +484,9 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Reads how many items follow, as a little-endian `u32`, and checks that
-    /// they can fit in the remaining bytes.
+    /// Reads a little-endian `u32` item count and checks that the items can fit.
     ///
+    /// The check compares the count with the bytes that remain after it.
     /// `min_item_size` is the fewest bytes one item can take. Zero is treated
     /// as one. Use [`Writer::item_count`] to write the count.
     ///
@@ -394,6 +494,29 @@ impl<'a> Reader<'a> {
     ///
     /// Returns [`Error::Truncated`] without advancing if the count itself is cut
     /// short, or [`Error::Invalid`] after consuming a count that can't fit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use df_binio::Reader;
+    ///
+    /// let mut data = [
+    ///     2, 0, 0, 0, // ID count, a `u32`
+    ///     10, 0,      // first ID, a `u16`
+    ///     20, 0,      // second ID
+    /// ];
+    /// let mut r = Reader::new("demo", &data);
+    /// let mut ids = Vec::new();
+    /// for _ in 0..r.item_count("id_count", 2)? {
+    ///     ids.push(r.u16("id")?);
+    /// }
+    /// assert_eq!(ids, [10, 20]);
+    ///
+    /// data[0] = 255; // more IDs than the remaining four bytes can hold
+    /// let mut r = Reader::new("demo", &data);
+    /// assert!(r.item_count("id_count", 2).is_err());
+    /// # Ok::<(), df_binio::Error>(())
+    /// ```
     pub fn item_count(&mut self, name: &str, min_item_size: u64) -> Result<u32> {
         let at = self.position;
         let count = self.u32(name)?;
@@ -447,6 +570,16 @@ fn field_path(path: &[String], name: &str) -> String {
 /// Methods that append a field return the writer, so you can chain them. If one
 /// fails, it leaves the buffer unchanged. [`Writer::within`] keeps whatever was
 /// written before the error.
+///
+/// # Examples
+///
+/// ```
+/// use df_binio::Writer;
+///
+/// let mut w = Writer::new("demo");
+/// w.u32(42).cstr(b"Hi");
+/// assert_eq!(w.into_inner(), [42, 0, 0, 0, b'H', b'i', 0]);
+/// ```
 #[derive(Debug)]
 pub struct Writer {
     out: Vec<u8>,
@@ -455,13 +588,22 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Creates an empty writer. Errors carry the `format` name.
+    /// Creates an empty writer.
+    ///
+    /// `format` is a label for error messages, such as `"dme"`. It doesn't affect
+    /// how the data is written.
     #[must_use]
     pub fn new(format: &'static str) -> Self {
         Self::with_capacity(format, 0)
     }
 
     /// Creates an empty writer with space for at least `capacity` bytes.
+    ///
+    /// `format` is a label for error messages, as in [`Writer::new`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` is above [`isize::MAX`].
     #[must_use]
     pub fn with_capacity(format: &'static str, capacity: usize) -> Self {
         Self {
@@ -483,13 +625,34 @@ impl Writer {
         self.out
     }
 
-    /// Runs `f` with `name` added to the field path of any error raised inside it,
-    /// like [`Reader::within`].
+    /// Writes a record with `f`, adding `name` to the field path of any error.
+    ///
+    /// Use this for nested or repeated records, so that an error says which one
+    /// failed: `players[0].state` rather than `state`. `name` is only used in
+    /// errors and isn't written to the output.
     ///
     /// # Errors
     ///
     /// Returns any error from `f`. The path is restored, but bytes that `f`
     /// already wrote stay in the buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use df_binio::Writer;
+    ///
+    /// let mut w = Writer::new("demo");
+    /// let err = w
+    ///     .within("players[0]", |w| {
+    ///         w.uvar("state", u32::MAX)?;
+    ///         Ok(())
+    ///     })
+    ///     .unwrap_err();
+    /// assert_eq!(
+    ///     err.to_string(),
+    ///     "demo: players[0].state at 0x0: 4294967295 exceeds the uvar maximum of 1073741823"
+    /// );
+    /// ```
     pub fn within<T>(
         &mut self,
         name: impl Into<String>,
@@ -565,14 +728,16 @@ impl Writer {
         self
     }
 
-    /// Appends the bytes and a NUL. Embedded NULs are kept, so
-    /// [`Reader::cstr`] will stop at the first one.
+    /// Appends the bytes and a NUL.
+    ///
+    /// Embedded NULs are kept, so [`Reader::cstr`] will stop at the first one.
     pub fn cstr(&mut self, bytes: &[u8]) -> &mut Self {
         self.bytes(bytes).u8(0)
     }
 
-    /// Appends an unsigned ForgeLight variable-length integer in the fewest bytes
-    /// that fit. See [the encoding](crate#how-the-integers-are-encoded).
+    /// Appends an unsigned ForgeLight variable-length integer.
+    ///
+    /// It takes the fewest bytes that fit. See [the encoding](crate#how-the-integers-are-encoded).
     ///
     /// # Errors
     ///
@@ -589,8 +754,9 @@ impl Writer {
         Ok(self.bytes(&(value << 2 | extra as u32).to_le_bytes()[..=extra]))
     }
 
-    /// Appends a signed ForgeLight variable-length integer in the fewest bytes
-    /// that fit. See [the encoding](crate#how-the-integers-are-encoded).
+    /// Appends a signed ForgeLight variable-length integer.
+    ///
+    /// It takes the fewest bytes that fit. See [the encoding](crate#how-the-integers-are-encoded).
     ///
     /// # Errors
     ///
@@ -611,12 +777,32 @@ impl Writer {
         ))
     }
 
-    /// Appends how many items follow, as a little-endian `u32`, for
-    /// [`Reader::item_count`] to read.
+    /// Appends an item count as a little-endian `u32`.
+    ///
+    /// Use [`Reader::item_count`] to read it.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] if `count` is above [`u32::MAX`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use df_binio::Writer;
+    ///
+    /// let ids = [10, 20];
+    /// let mut w = Writer::new("demo");
+    /// w.item_count("id_count", ids.len())?;
+    /// for id in ids {
+    ///     w.u16(id);
+    /// }
+    /// assert_eq!(w.as_slice(), &[
+    ///     2, 0, 0, 0, // ID count, a `u32`
+    ///     10, 0,      // first ID, a `u16`
+    ///     20, 0,      // second ID
+    /// ]);
+    /// # Ok::<(), df_binio::Error>(())
+    /// ```
     pub fn item_count(&mut self, name: &str, count: usize) -> Result<&mut Self> {
         let count = u32::try_from(count)
             .map_err(|_| self.invalid(name, format!("{count} doesn't fit in 32 bits")))?;

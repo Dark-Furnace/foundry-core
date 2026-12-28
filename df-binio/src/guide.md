@@ -1,6 +1,8 @@
 A small reader and writer for ForgeLight and other little-endian formats, with
-errors that name the field and byte offset. It works on data in memory and
-supports ForgeLight's variable-length integers.
+errors that name the field and byte offset.
+
+This crate works on data in memory and supports ForgeLight's variable-length
+integers.
 
 Use this crate to write a parser by hand, when what you read next depends on
 what you've already read. If a struct definition can describe your format, a
