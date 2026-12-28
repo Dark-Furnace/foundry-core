@@ -15,7 +15,8 @@ fn pack2_stored_bytes() {
 fn only_ascii_letters_change() {
     let name = " é/a\\b.dds ";
     let expected = " é/A\\B.DDS ".as_bytes();
-    assert_eq!(pack2_name_hash(name), crc64(expected));
+    // CRC-64 of `expected`, from a separate Python implementation.
+    assert_eq!(pack2_name_hash(name), 0x5cd5_fefe_905a_fcda);
     assert_eq!(jenkins_oaat_upper(name), jenkins_oaat(expected));
 }
 
@@ -26,9 +27,8 @@ fn every_crc_split() {
         let (a, b) = input.split_at(split);
         assert_eq!(crc32_update(crc32(a), b), 0xcbf4_3926);
         assert_eq!(crc32c_update(crc32c(a), b), 0xe306_9283);
-        assert_eq!(crc64_update(crc64(a), b), 0x3558_e8e9_79f6_0d7e);
     }
-    assert_eq!((crc32(b""), crc32c(b""), crc64(b"")), (0, 0, 0));
+    assert_eq!((crc32(b""), crc32c(b""), pack2_name_hash("")), (0, 0, 0));
 }
 
 #[test]
@@ -60,7 +60,10 @@ fn lookup2_block_boundaries() {
 #[test]
 fn names_can_be_raw_bytes() {
     let name = b"caf\xe9.dds";
-    assert_eq!(pack2_name_hash(name), crc64(b"CAF\xe9.DDS"));
+    // CRC-64 of `CAF\xe9.DDS`, from a separate Python implementation.
+    assert_eq!(pack2_name_hash(name), 0x0f9e_56dd_9562_f37d);
     assert_eq!(jenkins_oaat_upper(name), jenkins_oaat(b"CAF\xe9.DDS"));
     assert_eq!(pack2_name_hash("a.dds"), pack2_name_hash(b"a.dds"));
+    assert_eq!(jenkins_oaat("a.dds"), jenkins_oaat(b"a.dds"));
+    assert_eq!(jenkins_lookup2("a.dds"), jenkins_lookup2(b"a.dds"));
 }

@@ -31,44 +31,17 @@ const fn narrow(t: [u64; 256]) -> [u32; 256] {
     out
 }
 
-/// The reflected CRC-64 polynomial pack2 uses (the "Jones" polynomial).
-pub const CRC64_POLY: u64 = 0x95AC_9329_AC4B_C9B5;
-/// The reflected CRC-32 (IEEE 802.3, zlib's) polynomial.
-pub const CRC32_POLY: u32 = 0xEDB8_8320;
-/// The reflected CRC-32C (Castagnoli) polynomial.
-pub const CRC32C_POLY: u32 = 0x82F6_3B78;
-
-static CRC64_TABLE: [u64; 256] = reflected_table(CRC64_POLY);
-static CRC32_TABLE: [u32; 256] = narrow(reflected_table(CRC32_POLY as u64));
-static CRC32C_TABLE: [u32; 256] = narrow(reflected_table(CRC32C_POLY as u64));
-
-/// Computes the ForgeLight CRC-64 of bytes you have already prepared.
-///
-/// For Pack2 asset names, use [`pack2_name_hash`] to apply ASCII uppercasing.
-/// This variant uses the Jones polynomial with an initial register and
-/// final XOR of `0xFFFF_FFFF_FFFF_FFFF`.
-#[must_use]
-pub fn crc64(bytes: &[u8]) -> u64 {
-    crc64_update(0, bytes)
-}
-
-/// Updates a [`crc64`] checksum with the next chunk of data.
-///
-/// Start with zero and pass each result unchanged into the next call.
-/// The final result matches [`crc64`] on the concatenated chunks.
-#[must_use]
-pub fn crc64_update(crc: u64, bytes: &[u8]) -> u64 {
-    let mut c = !crc;
-    for &b in bytes {
-        c = CRC64_TABLE[((c ^ u64::from(b)) & 0xFF) as usize] ^ (c >> 8);
-    }
-    !c
-}
+/// The reflected Jones polynomial.
+static CRC64_TABLE: [u64; 256] = reflected_table(0x95AC_9329_AC4B_C9B5);
+/// The reflected IEEE 802.3 polynomial, as in zlib.
+static CRC32_TABLE: [u32; 256] = narrow(reflected_table(0xEDB8_8320));
+/// The reflected Castagnoli polynomial.
+static CRC32C_TABLE: [u32; 256] = narrow(reflected_table(0x82F6_3B78));
 
 /// Computes the identifier used to find an asset in a Pack2 index.
 ///
 /// Supply the archive name exactly as stored. Only ASCII letters are
-/// uppercased before hashing with [`crc64`]. Whitespace, path separators
+/// uppercased before hashing with CRC-64. Whitespace, path separators
 /// and non-ASCII characters are preserved.
 ///
 /// Accepts a string or raw bytes. Pass names that aren't valid UTF-8 as bytes,
@@ -91,7 +64,9 @@ fn crc32_with(table: &[u32; 256], crc: u32, bytes: &[u8]) -> u32 {
     !c
 }
 
-/// Computes the IEEE CRC-32 used by zlib and legacy `.pack` assets.
+/// Computes the IEEE CRC-32 used by legacy `.pack` assets and some Pack2 entries.
+///
+/// This is the same checksum as zlib's `crc32()`.
 ///
 /// For Pack2 entries with bit 4 of `zipFlag` clear, pass the bytes as stored.
 /// When bit 4 is set, use [`pack2_data_hash`].
@@ -103,7 +78,8 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// Updates a [`crc32`] checksum with the next chunk of data.
 ///
 /// Start with zero and pass each result unchanged into the next call.
-/// The final result matches [`crc32`] on the concatenated chunks.
+/// The final result matches [`crc32`] on the concatenated chunks. This works
+/// like passing a previous checksum to zlib's `crc32()`.
 #[must_use]
 pub fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
     crc32_with(&CRC32_TABLE, crc, bytes)
@@ -145,10 +121,10 @@ pub fn pack2_data_hash(name_hash: u64, stored: &[u8]) -> u32 {
 /// arithmetic and arithmetic right shifts. Implementations using unsigned
 /// shifts can produce different results for the same bytes.
 ///
-/// For DMAT texture names, use [`jenkins_oaat_upper`].
+/// Accepts a string or raw bytes. For DMAT texture names, use [`jenkins_oaat_upper`].
 #[must_use]
-pub fn jenkins_oaat(bytes: &[u8]) -> u32 {
-    oaat(bytes.iter().copied())
+pub fn jenkins_oaat(name: impl AsRef<[u8]>) -> u32 {
+    oaat(name.as_ref().iter().copied())
 }
 
 fn oaat(bytes: impl Iterator<Item = u8>) -> u32 {
@@ -172,11 +148,11 @@ pub fn jenkins_oaat_upper(name: impl AsRef<[u8]>) -> u32 {
     oaat(name.as_ref().iter().map(|b| b.to_ascii_uppercase()))
 }
 
-/// Hashes raw bytes with Bob Jenkins' lookup2 (`hash()` in `lookup2.c`, 1996) and seed zero.
+/// Computes Bob Jenkins' lookup2 hash (`hash()` in `lookup2.c`, 1996) with seed zero.
 ///
-/// For numeric string IDs, use [`locale_hash`] to construct the locale key input.
+/// Accepts a string or raw bytes. For numeric string IDs, use [`locale_hash`] to construct the locale key input.
 #[must_use]
-pub fn jenkins_lookup2(bytes: &[u8]) -> u32 {
+pub fn jenkins_lookup2(key: impl AsRef<[u8]>) -> u32 {
     fn mix(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
         a = a.wrapping_sub(b).wrapping_sub(c) ^ (c >> 13);
         b = b.wrapping_sub(c).wrapping_sub(a) ^ (a << 8);
@@ -189,6 +165,7 @@ pub fn jenkins_lookup2(bytes: &[u8]) -> u32 {
         c = c.wrapping_sub(a).wrapping_sub(b) ^ (b >> 15);
         (a, b, c)
     }
+    let bytes = key.as_ref();
     let word = |k: &[u8]| u32::from_le_bytes([k[0], k[1], k[2], k[3]]);
     let (mut a, mut b, mut c) = (0x9e37_79b9_u32, 0x9e37_79b9_u32, 0_u32);
     let mut chunks = bytes.chunks_exact(12);
@@ -217,7 +194,7 @@ pub fn jenkins_lookup2(bytes: &[u8]) -> u32 {
 /// using [`jenkins_lookup2`] with seed zero.
 #[must_use]
 pub fn locale_hash(id: u32) -> u32 {
-    jenkins_lookup2(format!("Global.Text.{id}").as_bytes())
+    jenkins_lookup2(format!("Global.Text.{id}"))
 }
 
 #[cfg(test)]
@@ -231,7 +208,7 @@ mod tests {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
         // The pack2 CRC-64 is not a catalogued variant (CRC-64/REDIS has the same polynomial but init 0 and no
         // xor-out), so this check value was computed with a Python reference implementation.
-        assert_eq!(crc64(b"123456789"), 0x3558_e8e9_79f6_0d7e);
+        assert_eq!(pack2_name_hash("123456789"), 0x3558_e8e9_79f6_0d7e);
         assert_eq!(pack2_name_hash("Amerish.zone"), 0xd0c4_4057_384e_6d54);
     }
 
@@ -263,7 +240,6 @@ mod tests {
     #[test]
     fn updates_compose() {
         let (a, b) = (b"Amerish_x64_0", b".pack2");
-        assert_eq!(crc64_update(crc64(a), b), crc64(b"Amerish_x64_0.pack2"));
         assert_eq!(crc32_update(crc32(a), b), crc32(b"Amerish_x64_0.pack2"));
         assert_eq!(crc32c_update(crc32c(a), b), crc32c(b"Amerish_x64_0.pack2"));
     }

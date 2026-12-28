@@ -1,8 +1,8 @@
 # df-hashes
 
-Reproduce ForgeLight identifiers and checksums for asset archives, materials,
-textures and localization files. `df-hashes` handles ASCII uppercasing, Pack2
-checksum byte order and signed Jenkins arithmetic without dependencies.
+Compute the hashes and checksums that ForgeLight games use to name and verify
+their assets. ForgeLight uses standard algorithms with small changes, so a
+general-purpose hash crate can give you the wrong result.
 
 ```toml
 [dependencies]
@@ -19,4 +19,5 @@ assert_eq!(pack2_name_hash("Amerish.zone"), 0xd0c4_4057_384e_6d54);
 assert_eq!(locale_hash(318), 3_335_246_055);
 ```
 
-See the [crate documentation](https://docs.rs/df-hashes/) for algorithm selection, checksum parameters and worked examples.
+The [crate guide](https://docs.rs/df-hashes/) shows which function to use for
+each task.
