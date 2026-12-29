@@ -91,4 +91,4 @@ cargo publish --dry-run -p df-binio
 ## License
 
 Foundry Core is licensed under the [GNU Affero General Public License](LICENSE),
-version 3 only (`AGPL-3.0-or-later`).
+version 3 or later (`AGPL-3.0-or-later`).
