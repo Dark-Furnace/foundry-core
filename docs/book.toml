@@ -1,0 +1,11 @@
+[book]
+title = "Foundry Core"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../target/site"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/Dark-Furnace/foundry-core"

@@ -7,6 +7,9 @@ reference assets across files.
 
 ## Libraries
 
+Browse the [workspace documentation](https://dark-furnace.github.io/foundry-core/)
+for the latest code on `main`. The links below point to published releases.
+
 | Crate | Use it to | Documentation |
 | --- | --- | --- |
 | [`df-binio`](df-binio) | Read and write binary records, decode ForgeLight variable-length integers and locate malformed fields. | [Binary I/O guide](https://docs.rs/df-binio/) |
@@ -27,6 +30,25 @@ df-hashes = "0.1"
 ```
 
 ## Development
+
+### Documentation
+
+Edit the [overview](docs/src/overview.md) to change the landing page and
+its API links. Add file format guides under `docs/src/formats/` and list
+each chapter in [SUMMARY.md](docs/src/SUMMARY.md).
+
+Install mdBook once with `cargo +stable install mdbook --version 0.5.4 --locked`.
+To preview the whole site, run these commands in Bash (Git Bash on Windows)
+and open `target/site/index.html`. Copy the API docs after each book build
+because mdBook clears its output directory.
+
+```sh
+cargo +stable doc --workspace --no-deps --locked
+mdbook build docs
+cp -Rn target/doc/. target/site/
+```
+
+### Tests and checks
 
 Run the workspace tests, including the examples in the crate guides and
 crate READMEs.
