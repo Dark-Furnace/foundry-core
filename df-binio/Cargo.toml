@@ -1,0 +1,14 @@
+[package]
+name = "df-binio"
+version = "0.1.0"
+description = "A small reader and writer for ForgeLight and other little-endian formats, with errors that name the field"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+keywords = ["binary", "parser", "serialization", "little-endian", "gamedev"]
+categories = ["encoding", "parsing", "game-development"]
+
+[lints]
+workspace = true

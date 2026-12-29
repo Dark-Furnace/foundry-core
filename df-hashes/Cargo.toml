@@ -1,0 +1,14 @@
+[package]
+name = "df-hashes"
+version = "0.1.0"
+description = "ForgeLight-compatible CRC and Jenkins hashes for asset archives, materials, textures and localization"
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+keywords = ["forgelight", "crc", "jenkins", "checksum", "gamedev"]
+categories = ["algorithms", "game-development"]
+
+[lints]
+workspace = true
