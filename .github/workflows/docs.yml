@@ -1,0 +1,60 @@
+name: Workspace documentation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      MDBOOK_VERSION: "0.5.4"
+      MDBOOK_SHA256: "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - name: Generate workspace documentation
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo +stable doc --workspace --no-deps --locked
+      - name: Install mdBook
+        run: |
+          release="https://github.com/rust-lang/mdBook/releases/download/v${MDBOOK_VERSION}"
+          curl -fsSL "$release/mdbook-v${MDBOOK_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -o mdbook.tar.gz
+          echo "$MDBOOK_SHA256  mdbook.tar.gz" | sha256sum --check
+          tar -xzf mdbook.tar.gz mdbook
+      - name: Assemble the guide and API reference
+        run: |
+          ./mdbook build docs
+          cp -Rn target/doc/. target/site/
+      - name: Check local links and crate coverage
+        run: bash docs/check-links.sh
+      - uses: actions/upload-pages-artifact@v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: target/site
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
