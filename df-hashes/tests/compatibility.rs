@@ -58,6 +58,20 @@ fn lookup2_block_boundaries() {
 }
 
 #[test]
+fn lookup2_binary_prefixes() {
+    // Independent JavaScript reference using zero-padded little-endian words.
+    // Lengths 12..=25 cover every tail size and the second block boundary.
+    let key: Vec<_> = (0..25u8).map(|i| i.wrapping_mul(37)).collect();
+    let expected = [
+        0x002eb6e5, 0x8125729e, 0xb5a1ee7e, 0xefe34f11, 0xeec2f7ef, 0xfce4490b, 0x5ca48d3d,
+        0xd6e87668, 0xd1435710, 0x2997d705, 0xa4f2ce18, 0xbda0473d, 0x9c60b7fb, 0x87c6d921,
+    ];
+    for (len, hash) in (12..).zip(expected) {
+        assert_eq!(jenkins_lookup2(&key[..len]), hash, "length {len}");
+    }
+}
+
+#[test]
 fn names_can_be_raw_bytes() {
     let name = b"caf\xe9.dds";
     // CRC-64 of `CAF\xe9.DDS`, from a separate Python implementation.

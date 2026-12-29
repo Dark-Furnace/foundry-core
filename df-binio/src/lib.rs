@@ -731,8 +731,23 @@ impl Writer {
     /// Appends the bytes and a NUL.
     ///
     /// Embedded NULs are kept, so [`Reader::cstr`] will stop at the first one.
+    /// Use [`Self::try_cstr`] to reject embedded NULs.
     pub fn cstr(&mut self, bytes: &[u8]) -> &mut Self {
         self.bytes(bytes).u8(0)
+    }
+
+    /// Appends a single NUL-terminated byte string. Supply the bytes without
+    /// the terminator. Empty strings and non-UTF-8 bytes are accepted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Invalid`] at the field's starting offset without
+    /// writing anything if `bytes` contains a NUL.
+    pub fn try_cstr(&mut self, name: &str, bytes: &[u8]) -> Result<&mut Self> {
+        if bytes.contains(&0) {
+            return Err(self.invalid(name, "string contains a NUL byte".into()));
+        }
+        Ok(self.cstr(bytes))
     }
 
     /// Appends an unsigned ForgeLight variable-length integer.

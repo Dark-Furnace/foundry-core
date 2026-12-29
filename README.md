@@ -67,5 +67,5 @@ cargo publish --dry-run -p df-binio
 
 ## License
 
-Foundry Core is licensed under the GNU General Public License v3.0 or later
-(`GPL-3.0-or-later`).
+Foundry Core is licensed under the [GNU Affero General Public License](LICENSE),
+version 3 only (`AGPL-3.0-or-later`).

@@ -3,6 +3,32 @@
 use df_binio::{Error, Reader, Writer};
 
 #[test]
+fn checked_strings_round_trip() {
+    let mut w = Writer::new("t");
+    w.try_cstr("empty", b"").unwrap();
+    w.try_cstr("name", b"\xffa").unwrap().u8(42);
+    let mut r = Reader::new("t", w.as_slice());
+    assert_eq!(r.cstr("empty").unwrap(), b"");
+    assert_eq!(r.cstr("name").unwrap(), b"\xffa");
+    assert_eq!(r.u8("flags"), Ok(42));
+    r.finish().unwrap();
+}
+
+#[test]
+fn checked_strings_reject_nuls_without_writing() {
+    let mut w = Writer::new("t");
+    w.u8(7);
+    for value in [b"\0ab", b"a\0b", b"ab\0"] {
+        let err = w.within("mesh", |w| w.try_cstr("name", value).map(|_| ()));
+        assert!(matches!(err, Err(Error::Invalid { field, offset: 1, .. })
+            if field == "mesh.name"));
+        assert_eq!(w.as_slice(), &[7]);
+    }
+    w.cstr(b"a\0b");
+    assert_eq!(w.as_slice(), b"\x07a\0b\0");
+}
+
+#[test]
 fn shortest_integer_encodings() {
     for width in 1..=4 {
         let max = (1u32 << (8 * width - 2)) - 1;

@@ -37,7 +37,11 @@ fn read_model(data: &[u8]) -> Result<Vec<Mesh<'_>>> {
     for i in 0..r.item_count("mesh_count", 8)? {
         // The name is only used in error messages.
         let mesh = r.within(format!("meshes[{i}]"), |r| {
+            let at = r.position();
             let stride = r.u32("stride")?;
+            if stride == 0 {
+                return Err(r.invalid("stride", at, "stride must be nonzero"));
+            }
             let vertex_count = r.u32("vertex_count")?;
             let vertices = r.array("vertices", vertex_count.into(), stride.into())?;
             Ok(Mesh { stride, vertices })
@@ -59,6 +63,13 @@ let mut data = [
 let meshes = read_model(&data)?;
 assert_eq!(meshes[0].stride, 4);
 assert_eq!(meshes[0].vertices, &data[20..]);
+
+// A zero stride would make any vertex count appear to fit.
+let mut empty = data[..20].to_vec();
+empty[12] = 0;
+let err = read_model(&empty).unwrap_err();
+assert_eq!(err.to_string(),
+    "dme: meshes[0].stride at 0xc: stride must be nonzero");
 
 data[12] = 40; // a stride that's too large
 let err = read_model(&data).unwrap_err();

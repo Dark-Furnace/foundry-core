@@ -53,7 +53,7 @@ use df_binio::{Reader, Writer};
 
 fn main() -> df_binio::Result<()> {
     let mut writer = Writer::new("demo");
-    writer.bytes(b"DEMO").u32(42).cstr(b"Example");
+    writer.bytes(b"DEMO").u32(42).try_cstr("name", b"Example")?;
 
     let mut reader = Reader::new("demo", writer.as_slice());
     reader.magic(b"DEMO")?;
@@ -67,7 +67,8 @@ fn main() -> df_binio::Result<()> {
 }
 ```
 
-`finish()` returns an error if any data is left unread.
+`try_cstr` rejects embedded NULs before writing the field. Use `cstr` if you
+want to preserve them. `finish()` returns an error if any data is left unread.
 
 ## Locate malformed fields
 
