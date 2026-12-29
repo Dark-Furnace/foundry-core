@@ -46,6 +46,7 @@ because mdBook clears its output directory.
 cargo +stable doc --workspace --no-deps --locked
 mdbook build docs
 cp -Rn target/doc/. target/site/
+bash docs/check-links.sh
 ```
 
 ### Tests and checks
